@@ -1,0 +1,57 @@
+name: FlowCode fuzzing
+
+on:
+  pull_request:
+  push:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deterministic-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: FLOW-CODE
+      - name: Run deterministic parser fuzz smoke
+        working-directory: FLOW-CODE
+        run: python3 scripts/fuzz_smoke.py
+
+  coverage-guided:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: FLOW-CODE
+      - name: Install AFL++ build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y afl++=4.09c-1ubuntu3 build-essential git libglib2.0-dev libpixman-1-dev ninja-build zlib1g-dev
+      - uses: actions/checkout@v4
+        with:
+          repository: AFLplusplus/AFLplusplus
+          ref: v4.09c
+          path: AFLplusplus
+      - name: Build AFL++ QEMU instrumentation
+        run: |
+          make -C AFLplusplus source-only
+          cd AFLplusplus/qemu_mode
+          ./build_qemu_support.sh
+          echo "$GITHUB_WORKSPACE/AFLplusplus" >> "$GITHUB_PATH"
+          echo "AFL_PATH=$GITHUB_WORKSPACE/AFLplusplus" >> "$GITHUB_ENV"
+      - name: Run parser coverage-guided campaigns
+        working-directory: FLOW-CODE
+        run: |
+          mkdir -p "$RUNNER_TEMP/flowcode-afl"
+          python3 scripts/fuzz_afl.py --duration 60 --out-dir "$RUNNER_TEMP/flowcode-afl"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: flowcode-afl-corpora-and-findings
+          path: ${{ runner.temp }}/flowcode-afl
+          if-no-files-found: warn

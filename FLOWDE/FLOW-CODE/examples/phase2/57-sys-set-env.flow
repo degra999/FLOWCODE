@@ -1,0 +1,14 @@
+use convert
+use io
+use sys
+
+@main
+    "FLOW_TEST_OVL" -> sys.set_env "one" -> convert.to_str -> io.show
+    "FLOW_TEST_OVL" -> sys.env | "NONE" -> io.show
+    "FLOW_TEST_OVL" -> sys.set_env "two" -> convert.to_str -> io.show
+    "FLOW_TEST_OVL" -> sys.env | "NONE" -> io.show
+    "FLOW_TEST_OVL" -> sys.unset_env -> convert.to_str -> io.show
+    "FLOW_TEST_OVL" -> sys.env | "NONE" -> io.show
+    "" -> sys.set_env "x" -> convert.to_str -> io.show
+    "A=B" -> sys.set_env "x" -> convert.to_str -> io.show
+    "" -> sys.unset_env -> convert.to_str -> io.show

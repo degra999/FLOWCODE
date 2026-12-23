@@ -1,0 +1,9 @@
+use collections
+use io
+
+@main
+    collections.priority_queue_new -> collections.priority_queue_push 3 -> collections.priority_queue_push 9 -> collections.priority_queue_push 1 -> collections.priority_queue_push 6 -> queue
+    queue -> collections.priority_queue_peek | 0 -> io.show
+    queue -> collections.priority_queue_values -> io.show
+    queue -> collections.priority_queue_remove_max -> remaining
+    remaining -> collections.priority_queue_values -> io.show

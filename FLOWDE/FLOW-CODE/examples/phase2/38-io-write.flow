@@ -1,0 +1,7 @@
+use io
+
+@main
+    "Hello" -> io.write
+    ", " -> io.write
+    "FlowCode!" -> io.show
+    "This message goes to stderr." -> io.show_error

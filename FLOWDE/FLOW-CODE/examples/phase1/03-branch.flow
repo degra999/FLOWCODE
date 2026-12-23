@@ -1,0 +1,8 @@
+use io
+
+@main
+    7 >= 5
+        yes ->
+            "yes" -> io.show
+        no ->
+            "no" -> io.show

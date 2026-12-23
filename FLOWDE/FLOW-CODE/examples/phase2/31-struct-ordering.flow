@@ -1,0 +1,13 @@
+use collections
+use debug
+use io
+#Point
+    x:int
+    label:string
+@main
+    Point 2 "b" -> high
+    Point 1 "z" -> middle
+    Point 1 "a" -> low
+    low < middle -> io.show
+    middle <= high -> io.show
+    [high, middle, low] -> collections.sort -> debug.format -> io.show

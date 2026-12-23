@@ -1,0 +1,243 @@
+// Pure-FlowCode Unified Native CLI Driver `flow` (self-hosted, zero wrapper).
+// Dispatches the complete daily FlowCode toolchain from sibling ELF64 binaries
+// inside the same directory as `flow` (or FLOW_BIN_DIR fallback `./FLOW-CODE/bin`).
+//
+// Usage:
+//   flow build <in.flow> -o <out> [--native]
+//   flow run <in.flow> [-- <args...>]
+//   flow check <in.flow> [--no-warnings]
+//   flow emit <in.flowc> <out_elf>
+//   flow fmt [--check|--write|--stdout] <path...>
+//   flow test [args...]
+//   flow debug <info|disasm|run|debug> <file.flowc> [args...]
+//   flow pkg <pack|inspect|verify|unpack> [args...]
+//   flow freestanding <kernel.flow> <kernel.elf|kernel.bin|kernel.efi> [--flat|--uefi]
+//   flow lsp
+//   flow version
+
+use io
+use fs
+use text
+use collections
+use convert
+use sys
+use result
+use option
+use debug
+
+@empty_strs
+    [] -> out
+    out -> back
+
+@resolve_tool name:string
+    "FLOW_BIN_DIR" -> sys.env -> bin_dir
+    bin_dir -> option.is_some -> has_bin_dir
+    has_bin_dir
+        yes ->
+            bin_dir -> option.unwrap -> dir
+            dir -> fs.join name -> c0
+            c0 -> fs.exists | false -> ok0
+            ok0
+                yes ->
+                    c0 -> back
+    "FLOW-CODE/bin/" -> text.append name -> c1
+    c1 -> fs.exists | false -> ok1
+    ok1
+        yes ->
+            c1 -> back
+    "bin/" -> text.append name -> c2
+    c2 -> fs.exists | false -> ok2
+    ok2
+        yes ->
+            c2 -> back
+    "/app/applet/FLOW-CODE/bin/" -> text.append name -> c3
+    c3 -> fs.exists | false -> ok3
+    ok3
+        yes ->
+            c3 -> back
+    name -> back
+
+@emit_stderr msg:string
+    msg -> text.is_empty -> no_err
+    no_err == false
+        yes ->
+            msg -> text.trim -> trimmed
+            trimmed -> io.show_error
+
+@run_passthrough tool:string extra:list<string>
+    empty_strs -> set argv
+    argv -> collections.add tool -> argv
+    extra -> collections.count -> en
+    0 -> set ei
+    loop en
+        extra -> collections.at ei | "" -> a
+        argv -> collections.add a -> argv
+        ei + 1 -> ei
+    argv -> sys.run -> result.unwrap -> po
+    po.stdout -> text.is_empty -> no_out
+    no_out == false
+        yes ->
+            po.stdout -> io.write
+            io.flush
+    po.stderr -> emit_stderr
+    po.status != 0
+        yes ->
+            po.status -> sys.exit
+
+@slice_args args:list<string> start:int
+    empty_strs -> set out
+    args -> collections.count -> n
+    start -> set i
+    n - start -> rem
+    rem > 0
+        yes ->
+            loop rem
+                args -> collections.at i | "" -> a
+                out -> collections.add a -> out
+                i + 1 -> i
+    out -> back
+
+@usage
+    "usage: flow <build|run|check|emit|fmt|test|debug|pkg|lsp|freestanding|version> [args...]" -> debug.fail
+
+@has_flag args:list<string> flag:string
+    false -> set found
+    args -> collections.count -> n
+    0 -> set i
+    loop n
+        args -> collections.at i | "" -> a
+        a == flag
+            yes ->
+                true -> found
+        i + 1 -> i
+    found -> back
+
+@path_basename p:string
+    p -> text.split "/" -> parts
+    parts -> collections.last | p -> back
+
+@main
+    sys.args -> args
+    args -> collections.count -> argc
+    argc < 1
+        yes ->
+            usage
+    args -> collections.at 0 | "" -> cmd
+
+    cmd == "pkg"
+        yes ->
+            "flow_pkg" -> resolve_tool -> tool
+            args -> slice_args 1 -> sub
+            run_passthrough tool sub
+        no ->
+            cmd == "version"
+                yes ->
+                    "flow 0.1.0 (self-hosted native x86-64 toolchain)" -> io.show
+                no ->
+                    cmd == "build"
+                        yes ->
+                            "flowc" -> resolve_tool -> tool
+                            args -> slice_args 0 -> sub
+                            run_passthrough tool sub
+                        no ->
+                            cmd == "check"
+                                yes ->
+                                    "flowc" -> resolve_tool -> tool
+                                    args -> slice_args 0 -> sub
+                                    run_passthrough tool sub
+                                no ->
+                                    cmd == "emit"
+                                        yes ->
+                                            "flowc" -> resolve_tool -> tool
+                                            args -> slice_args 0 -> sub
+                                            run_passthrough tool sub
+                                        no ->
+                                            cmd == "fmt"
+                                                yes ->
+                                                    "flow_fmt" -> resolve_tool -> tool
+                                                    args -> slice_args 1 -> sub
+                                                    run_passthrough tool sub
+                                                no ->
+                                                    cmd == "debug"
+                                                        yes ->
+                                                            "flow_debug" -> resolve_tool -> tool
+                                                            args -> slice_args 1 -> sub
+                                                            run_passthrough tool sub
+                                                        no ->
+                                                            cmd == "lsp"
+                                                                yes ->
+                                                                    "flow_lsp" -> resolve_tool -> tool
+                                                                    args -> slice_args 1 -> sub
+                                                                    run_passthrough tool sub
+                                                                no ->
+                                                                    cmd == "freestanding"
+                                                                        yes ->
+                                                                            "flow_freestanding" -> resolve_tool -> tool
+                                                                            args -> slice_args 1 -> sub
+                                                                            run_passthrough tool sub
+                                                                        no ->
+                                                                            cmd == "test"
+                                                                                yes ->
+                                                                                    "flow_test" -> resolve_tool -> tool
+                                                                                    args -> slice_args 1 -> rest
+                                                                                    empty_strs -> set sub
+                                                                                    rest -> has_flag "--flowc" -> already_fc
+                                                                                    already_fc == false
+                                                                                        yes ->
+                                                                                            "flowc" -> resolve_tool -> fc_bin
+                                                                                            sub -> collections.add "--flowc" -> sub
+                                                                                            sub -> collections.add fc_bin -> sub
+                                                                                    rest -> collections.count -> rn
+                                                                                    0 -> set ri
+                                                                                    loop rn
+                                                                                        rest -> collections.at ri | "" -> ra
+                                                                                        sub -> collections.add ra -> sub
+                                                                                        ri + 1 -> ri
+                                                                                    run_passthrough tool sub
+                                                                                no ->
+                                                                                    cmd == "run"
+                                                                                        yes ->
+                                                                                            argc < 2
+                                                                                                yes ->
+                                                                                                    "usage: flow run <input.flow> [-- <args...>]" -> debug.fail
+                                                                                            args -> collections.at 1 | "" -> in_path
+                                                                                            "flowc" -> resolve_tool -> fc_bin
+                                                                                            in_path -> path_basename -> bn
+                                                                                            "/tmp/flow_run_" -> text.append bn -> text.append ".elf" -> tmp_elf
+                                                                                            [fc_bin, "build", in_path, "-o", tmp_elf, "--native"] -> sys.run -> result.unwrap -> bpo
+                                                                                            bpo.status != 0
+                                                                                                yes ->
+                                                                                                    bpo.stderr -> emit_stderr
+                                                                                                    "flow run: compilation failed" -> debug.fail
+                                                                                            empty_strs -> set run_argv
+                                                                                            run_argv -> collections.add tmp_elf -> run_argv
+                                                                                            2 -> set idx
+                                                                                            false -> set saw_sep
+                                                                                            argc - 2 -> rem
+                                                                                            rem > 0
+                                                                                                yes ->
+                                                                                                    loop rem
+                                                                                                        args -> collections.at idx | "" -> arg
+                                                                                                        saw_sep == false
+                                                                                                            yes ->
+                                                                                                                arg == "--"
+                                                                                                                    yes ->
+                                                                                                                        true -> saw_sep
+                                                                                                                    no ->
+                                                                                                                        run_argv -> collections.add arg -> run_argv
+                                                                                                            no ->
+                                                                                                                run_argv -> collections.add arg -> run_argv
+                                                                                                        idx + 1 -> idx
+                                                                                            run_argv -> sys.run -> result.unwrap -> po
+                                                                                            tmp_elf -> fs.remove -> _rm_res
+                                                                                            po.stdout -> text.is_empty -> no_out
+                                                                                            no_out == false
+                                                                                                yes ->
+                                                                                                    po.stdout -> io.write
+                                                                                                    io.flush
+                                                                                            po.stderr -> emit_stderr
+                                                                                            po.status != 0
+                                                                                                yes ->
+                                                                                                    po.status -> sys.exit
+                                                                                        no ->
+                                                                                            usage

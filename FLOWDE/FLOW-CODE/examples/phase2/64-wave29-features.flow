@@ -1,0 +1,78 @@
+// Wave 29: #019 generic trait bounds, #153 mem.swap, #154 mem.replace,
+// #165 sys.cpu_count, #197 #[cfg(...)], #199 @inline/#[inline], and
+// Phase 7D.1 packed runtime masking/sign-extension helpers.
+
+trait Printable
+    @render v:int
+
+#Tag
+    id: int
+
+impl Printable for Tag
+    @render v:int
+        v + 1 -> back
+
+#[inline]
+@add_bonus<T: Printable> x:int
+    x + 10 -> back
+
+@inline
+@pair_sum<A: Printable, B: Printable> a:int b:int
+    a + b -> back
+
+#[cfg(os="linux")]
+@platform_label
+    "linux-x86_64" -> back
+
+#[cfg(os="windows")]
+@platform_label
+    "windows" -> back
+
+#[cfg(not(arch="aarch64"))]
+@arch_ok
+    true -> back
+
+@main
+    // #197 conditional compilation
+    platform_label -> pl
+    pl == "linux-x86_64" -> debug.assert
+    arch_ok -> debug.assert
+
+    // #199 inline hint + #019 generic trait bounds
+    5 -> add_bonus -> ab
+    ab == 15 -> debug.assert
+    3 -> pair_sum 4 -> ps
+    ps == 7 -> debug.assert
+
+    // #153 mem.swap
+    11 -> set a
+    22 -> set b
+    mem.swap a b -> _
+    a == 22 -> debug.assert
+    b == 11 -> debug.assert
+
+    // #154 mem.replace
+    100 -> set cur
+    mem.replace cur 250 -> old
+    old == 100 -> debug.assert
+    cur == 250 -> debug.assert
+
+    // #165 sys.cpu_count
+    sys.cpu_count -> ncpu
+    ncpu >= 1 -> debug.assert
+
+    // Phase 7D.1 packed runtime masking / sign-extension
+    300 -> packed.mask_u8 -> m8
+    m8 == 44 -> debug.assert
+    70000 -> packed.mask_u16 -> m16
+    m16 == 4464 -> debug.assert
+    4294967305 -> packed.mask_u32 -> m32
+    m32 == 9 -> debug.assert
+    255 -> packed.sign_ext_i8 -> s8
+    s8 == -1 -> debug.assert
+    65535 -> packed.sign_ext_i16 -> s16
+    s16 == -1 -> debug.assert
+    4294967295 -> packed.sign_ext_i32 -> s32
+    s32 == -1 -> debug.assert
+
+    "WAVE29_OK" -> io.show

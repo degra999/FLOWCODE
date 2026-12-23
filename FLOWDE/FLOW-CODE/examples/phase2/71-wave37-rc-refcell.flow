@@ -1,0 +1,256 @@
+use rc
+use refcell
+use result
+use debug
+use io
+
+@main
+    // 1) rc (#158): single-thread reference counting with Rc::get_mut exclusivity and drop invalidation
+    10 -> rc.new -> h
+    h -> rc.is_valid -> v0
+    v0 == false
+        yes ->
+            "rc.new should be valid" -> debug.fail
+    h -> rc.count -> c0
+    c0 != 1
+        yes ->
+            "rc initial count must be 1" -> debug.fail
+    h -> rc.get -> g0
+    g0 -> result.unwrap -> gv0
+    gv0 != 10
+        yes ->
+            "rc initial get mismatch" -> debug.fail
+
+    // Unique handle allows rc.set
+    h -> rc.set 25 -> s0
+    s0 -> result.is_ok -> s0_ok
+    s0_ok == false
+        yes ->
+            "unique rc.set must succeed" -> debug.fail
+    h -> rc.get -> g1
+    g1 -> result.unwrap -> gv1
+    gv1 != 25
+        yes ->
+            "rc.get after set mismatch" -> debug.fail
+
+    // Clone increases refcount and blocks rc.set (shared mutation forbidden)
+    h -> rc.clone -> cl_r
+    cl_r -> result.unwrap -> h2
+    h -> rc.count -> c1
+    c1 != 2
+        yes ->
+            "rc count after clone must be 2" -> debug.fail
+    h2 -> rc.count -> c1b
+    c1b != 2
+        yes ->
+            "cloned rc handle must report same count" -> debug.fail
+    h -> rc.set 99 -> s_shared
+    s_shared -> result.is_err -> sh_err
+    sh_err == false
+        yes ->
+            "shared rc.set must return Err" -> debug.fail
+    h -> rc.get -> g2
+    g2 -> result.unwrap -> gv2
+    gv2 != 25
+        yes ->
+            "failed shared rc.set must not mutate" -> debug.fail
+
+    // Drop one handle restores uniqueness (count 1) and allows mutation again
+    h2 -> rc.drop -> d1
+    d1 -> result.unwrap -> dc1
+    dc1 != 1
+        yes ->
+            "rc.drop from 2 must return 1" -> debug.fail
+    h -> rc.set 42 -> s1
+    s1 -> result.is_ok -> s1_ok
+    s1_ok == false
+        yes ->
+            "rc.set after dropping clone must succeed" -> debug.fail
+    h -> rc.get -> g3
+    g3 -> result.unwrap -> gv3
+    gv3 != 42
+        yes ->
+            "rc.get after unique set mismatch" -> debug.fail
+
+    // Final drop invalidates handle; subsequent get/clone/set/drop return Err
+    h -> rc.drop -> d2
+    d2 -> result.unwrap -> dc2
+    dc2 != 0
+        yes ->
+            "final rc.drop must return 0" -> debug.fail
+    h -> rc.is_valid -> v1
+    v1
+        yes ->
+            "dropped rc handle must be invalid" -> debug.fail
+    h -> rc.count -> c2
+    c2 != 0
+        yes ->
+            "dropped rc count must be 0" -> debug.fail
+    h -> rc.get -> g_bad
+    g_bad -> result.is_err -> gb_err
+    gb_err == false
+        yes ->
+            "rc.get on dropped handle must fail" -> debug.fail
+    h -> rc.clone -> cl_bad
+    cl_bad -> result.is_err -> cb_err
+    cb_err == false
+        yes ->
+            "rc.clone on dropped handle must fail" -> debug.fail
+    h -> rc.set 7 -> st_bad
+    st_bad -> result.is_err -> sb_err
+    sb_err == false
+        yes ->
+            "rc.set on dropped handle must fail" -> debug.fail
+    h -> rc.drop -> d_bad
+    d_bad -> result.is_err -> db_err
+    db_err == false
+        yes ->
+            "double rc.drop must fail" -> debug.fail
+
+    // Null handle safety
+    0 -> rc.is_valid -> v_null
+    v_null
+        yes ->
+            "null rc handle must be invalid" -> debug.fail
+    0 -> rc.count -> c_null
+    c_null != 0
+        yes ->
+            "null rc count must be 0" -> debug.fail
+    0 -> rc.get -> g_null
+    g_null -> result.is_err -> gn_err
+    gn_err == false
+        yes ->
+            "null rc.get must fail" -> debug.fail
+
+    // 2) refcell (#160): runtime-checked aliasing exclusivity (multiple readers OR one mut)
+    100 -> refcell.new -> rf
+    rf -> refcell.borrow_state -> rs0
+    rs0 != 0
+        yes ->
+            "refcell initial state must be 0" -> debug.fail
+
+    // Multiple immutable borrows allowed
+    rf -> refcell.borrow -> b1
+    b1 -> result.unwrap -> bv1
+    bv1 != 100
+        yes ->
+            "refcell.borrow value mismatch" -> debug.fail
+    rf -> refcell.borrow -> b2
+    b2 -> result.unwrap -> bv2
+    bv2 != 100
+        yes ->
+            "second refcell.borrow mismatch" -> debug.fail
+    rf -> refcell.borrow_state -> rs2
+    rs2 != 2
+        yes ->
+            "refcell reader count must be 2" -> debug.fail
+
+    // Mut borrow and try_set rejected while readers active
+    rf -> refcell.borrow_mut -> bm_fail1
+    bm_fail1 -> result.is_err -> bmf1
+    bmf1 == false
+        yes ->
+            "borrow_mut while read-borrowed must fail" -> debug.fail
+    rf -> refcell.try_set 200 -> ts_fail1
+    ts_fail1 -> result.is_err -> tsf1
+    tsf1 == false
+        yes ->
+            "try_set while read-borrowed must fail" -> debug.fail
+    rf -> refcell.release_mut -> rm_fail1
+    rm_fail1 -> result.is_err -> rmf1
+    rmf1 == false
+        yes ->
+            "release_mut while read-borrowed must fail" -> debug.fail
+
+    // Release both readers back to 0
+    rf -> refcell.release_read -> rr1
+    rr1 -> result.unwrap -> rrc1
+    rrc1 != 1
+        yes ->
+            "release_read from 2 must return 1" -> debug.fail
+    rf -> refcell.release_read -> rr2
+    rr2 -> result.unwrap -> rrc2
+    rrc2 != 0
+        yes ->
+            "release_read from 1 must return 0" -> debug.fail
+    rf -> refcell.release_read -> rr_fail
+    rr_fail -> result.is_err -> rrf
+    rrf == false
+        yes ->
+            "extra release_read must fail" -> debug.fail
+
+    // Exclusive mutable borrow succeeds when state == 0
+    rf -> refcell.borrow_mut -> bm1
+    bm1 -> result.unwrap -> bmv1
+    bmv1 != 100
+        yes ->
+            "borrow_mut initial value mismatch" -> debug.fail
+    rf -> refcell.borrow_state -> rs_m
+    rs_m != -1
+        yes ->
+            "refcell mut state must be -1" -> debug.fail
+
+    // Reentrant read or second mut borrow rejected
+    rf -> refcell.borrow -> b_fail_m
+    b_fail_m -> result.is_err -> bfm
+    bfm == false
+        yes ->
+            "borrow while mut-borrowed must fail" -> debug.fail
+    rf -> refcell.borrow_mut -> bm_fail2
+    bm_fail2 -> result.is_err -> bmf2
+    bmf2 == false
+        yes ->
+            "second borrow_mut must fail" -> debug.fail
+    rf -> refcell.release_read -> rr_fail_m
+    rr_fail_m -> result.is_err -> rrfm
+    rrfm == false
+        yes ->
+            "release_read while mut-borrowed must fail" -> debug.fail
+
+    // try_set succeeds under exclusive mut borrow
+    rf -> refcell.try_set 305 -> ts_ok
+    ts_ok -> result.unwrap -> tsv
+    tsv != 305
+        yes ->
+            "try_set return mismatch" -> debug.fail
+
+    // Release mut borrow and verify persisted value
+    rf -> refcell.release_mut -> rm_ok
+    rm_ok -> result.unwrap -> rmv
+    rmv != 0
+        yes ->
+            "release_mut must return 0" -> debug.fail
+    rf -> refcell.borrow_state -> rs_end
+    rs_end != 0
+        yes ->
+            "refcell state after release_mut must be 0" -> debug.fail
+    rf -> refcell.try_set 400 -> ts_fail2
+    ts_fail2 -> result.is_err -> tsf2
+    tsf2 == false
+        yes ->
+            "try_set without mut borrow must fail" -> debug.fail
+    rf -> refcell.borrow -> b_final
+    b_final -> result.unwrap -> bvf
+    bvf != 305
+        yes ->
+            "refcell final read mismatch" -> debug.fail
+    rf -> refcell.release_read -> rr_final
+    rr_final -> result.unwrap -> _
+
+    // Null handle safety
+    0 -> refcell.borrow_state -> rsn
+    rsn != 0
+        yes ->
+            "null refcell state must be 0" -> debug.fail
+    0 -> refcell.borrow -> bn
+    bn -> result.is_err -> bne
+    bne == false
+        yes ->
+            "null refcell.borrow must fail" -> debug.fail
+    0 -> refcell.borrow_mut -> bmn
+    bmn -> result.is_err -> bmne
+    bmne == false
+        yes ->
+            "null refcell.borrow_mut must fail" -> debug.fail
+
+    "WAVE37_OK" -> io.show

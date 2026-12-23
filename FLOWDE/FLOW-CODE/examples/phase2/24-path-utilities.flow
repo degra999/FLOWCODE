@@ -1,0 +1,12 @@
+use fs
+use io
+use option
+use result
+
+@main
+    "examples/phase2" -> fs.join "24-path-utilities.flow" -> path
+    path -> fs.parent -> option.unwrap -> io.show
+    path -> fs.file_name -> option.unwrap -> io.show
+    path -> fs.extension -> option.unwrap -> io.show
+    path -> fs.is_file -> result.unwrap -> io.show
+    io.flush

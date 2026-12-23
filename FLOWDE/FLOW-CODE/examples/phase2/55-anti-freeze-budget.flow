@@ -1,0 +1,25 @@
+use io
+use convert
+
+@turbo
+@sum_turbo n:int
+    0 -> set s
+    0 -> set i
+    loop n
+        s + i -> s
+        i + 1 -> i
+    s -> back
+
+@sum_checked n:int
+    0 -> set s
+    0 -> set i
+    loop n
+        s + i -> s
+        i + 1 -> i
+    s -> back
+
+@main
+    sum_turbo 10000 -> a
+    sum_checked 10000 -> b
+    a -> convert.to_str -> io.show
+    b -> convert.to_str -> io.show

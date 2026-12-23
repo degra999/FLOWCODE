@@ -1,0 +1,20 @@
+use collections
+use io
+@main
+    collections.list_new -> collections.add 3 -> with_three
+    with_three -> collections.add 1 -> with_one
+    with_one -> collections.add 1 -> with_duplicate
+    with_duplicate -> collections.insert 1 2 | [0] -> inserted
+    inserted -> collections.swap_remove 2 | [0] -> swapped
+    swapped -> collections.extend [2, 0] -> extended
+    extended -> collections.sort -> sorted
+    sorted -> collections.dedup -> unique
+    unique -> io.show
+    unique -> collections.last | 0 -> io.show
+    unique -> collections.contains 2 -> io.show
+    unique -> collections.reverse -> reversed
+    reversed -> io.show
+    unique -> collections.count -> io.show
+    unique -> collections.clear -> io.show
+    4 -> collections.list_with_capacity | [0] -> collections.add 5 -> reserved
+    reserved -> io.show

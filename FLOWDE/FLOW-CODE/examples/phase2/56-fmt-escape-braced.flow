@@ -1,0 +1,13 @@
+use io
+
+@main
+    "name" -> name
+    42 -> n
+    "src" -> dir
+    "app" -> file
+    "world" -> who
+    "price: $$10" -> io.show
+    "literal: $$name" -> io.show
+    "${n}ms" -> io.show
+    "${dir}/${file}.flow" -> io.show
+    "${who} -> ${n}ms ($$ok)" -> io.show

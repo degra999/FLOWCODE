@@ -1,0 +1,6 @@
+use collections
+use io
+
+@main
+    ["tea", "coffee"] -> set drinks
+    drinks -> collections.at 0 | "none" -> io.show

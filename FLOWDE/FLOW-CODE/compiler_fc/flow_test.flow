@@ -1,0 +1,267 @@
+use io
+use fs
+use text
+use collections
+use convert
+use sys
+use result
+use debug
+
+@json_escape s:string
+    s -> text.replace "\\" "\\\\" -> s1
+    s1 -> text.replace "\"" "\\\"" -> s2
+    s2 -> text.replace "\n" "\\n" -> s3
+    s3 -> text.replace "\r" "\\r" -> s4
+    s4 -> text.replace "\t" "\\t" -> back
+
+@is_test_file name:string
+    name -> text.ends_with ".flow" -> is_flow
+    is_flow == false
+        yes ->
+            false -> back
+    name -> text.starts_with "test_" -> pfx
+    name -> text.ends_with "_test.flow" -> sfx
+    pfx or sfx -> back
+
+@resolve_flowc custom:string
+    custom -> text.is_empty -> is_emp
+    is_emp == false
+        yes ->
+            custom -> back
+    "./flowc" -> fs.exists | false -> has_local
+    has_local
+        yes ->
+            "./flowc" -> back
+    "/usr/local/bin/flowc" -> fs.exists | false -> has_usr
+    has_usr
+        yes ->
+            "/usr/local/bin/flowc" -> back
+    "flowc" -> back
+
+@synthesize_test_runner tmp_dir:string idx:int path:string
+    path -> fs.read -> rres
+    rres -> result.is_ok -> rok
+    rok == false
+        yes ->
+            path -> back
+    rres -> result.unwrap -> src
+    src -> text.split "\n" -> lines
+    lines -> collections.count -> lc
+    [""] -> collections.remove_last -> set test_fns
+    "" -> set out_src
+    false -> set saw_attr
+    false -> set has_main
+    0 -> set li
+    loop lc
+        lines -> collections.at li | "" -> ln
+        ln -> text.trim -> tr
+        tr == "#[test]"
+            yes ->
+                true -> saw_attr
+            no ->
+                tr -> text.starts_with "@main" -> is_m
+                is_m
+                    yes ->
+                        true -> has_main
+                saw_attr
+                    yes ->
+                        tr -> text.starts_with "@" -> is_fn
+                        is_fn
+                            yes ->
+                                tr -> text.split " " -> parts
+                                parts -> collections.at 0 | "" -> head
+                                head -> text.split "" -> chars
+                                chars -> collections.count -> hlen
+                                "" -> set fname
+                                1 -> set hi
+                                loop hlen
+                                    hi < hlen
+                                        yes ->
+                                            chars -> collections.at hi | "" -> ch
+                                            fname -> text.append ch -> fname
+                                            hi + 1 -> hi
+                                fname -> text.is_empty -> f_emp
+                                f_emp == false
+                                    yes ->
+                                        test_fns -> collections.add fname -> test_fns
+                                false -> saw_attr
+                out_src -> text.append ln -> text.append "\n" -> out_src
+        li + 1 -> li
+    test_fns -> collections.count -> tcnt
+    tcnt == 0 -> no_tests
+    no_tests or has_main
+        yes ->
+            path -> back
+    out_src -> text.append "\n@main\n" -> out_src
+    0 -> set ti
+    loop tcnt
+        test_fns -> collections.at ti | "" -> tfn
+        out_src -> text.append "    " -> text.append tfn -> text.append "\n" -> out_src
+        ti + 1 -> ti
+    idx -> convert.to_str -> idx_s
+    "wrap_" -> text.append idx_s -> text.append ".flow" -> wname
+    tmp_dir -> fs.join wname -> wpath
+    out_src -> fs.write wpath -> wr
+    wr -> result.is_ok -> wok
+    wok == false
+        yes ->
+            path -> back
+    wpath -> back
+
+@run_one flowc_bin:string tmp_dir:string idx:int path:string
+    run_path_tmp flowc_bin tmp_dir idx path -> back
+
+@run_path_tmp flowc_bin:string tmp_dir:string idx:int path:string
+    synthesize_test_runner tmp_dir idx path -> build_path
+    idx -> convert.to_str -> idx_s
+    "t_" -> text.append idx_s -> fname
+    tmp_dir -> fs.join fname -> out_bin
+    [flowc_bin, "build", build_path, "-o", out_bin, "--native"] -> sys.run -> result.unwrap -> co
+    co.status != 0
+        yes ->
+            co.stderr -> text.trim -> c_err
+            c_err -> text.is_empty -> c_emp
+            c_emp
+                yes ->
+                    co.stdout -> text.trim -> c_err
+            "compile failed: " -> text.append c_err -> back
+    [out_bin] -> sys.run -> result.unwrap -> ro
+    ro.status != 0
+        yes ->
+            ro.stderr -> text.trim -> r_err
+            r_err -> text.is_empty -> r_emp
+            r_emp
+                yes ->
+                    ro.stdout -> text.trim -> r_err
+            ro.status -> convert.to_str -> rs
+            "exit " -> text.append rs -> text.append ": " -> text.append r_err -> back
+    "" -> back
+
+@main
+    sys.args -> args
+    args -> collections.count -> argc
+    "" -> set target
+    "" -> set flowc_arg
+    false -> set json_mode
+    0 -> set i
+    loop argc
+        i < argc
+            yes ->
+                args -> collections.at i | "" -> a
+                a == "--json"
+                    yes ->
+                        true -> json_mode
+                    no ->
+                        a == "--flowc"
+                            yes ->
+                                i + 1 -> i
+                                i >= argc
+                                    yes ->
+                                        "usage: flow_test <file_or_dir> [--flowc <path>] [--json]" -> debug.fail
+                                args -> collections.at i | "" -> flowc_arg
+                            no ->
+                                target -> text.is_empty -> need_t
+                                need_t == false
+                                    yes ->
+                                        "usage: flow_test <file_or_dir> [--flowc <path>] [--json]" -> debug.fail
+                                a -> target
+                i + 1 -> i
+    target -> text.is_empty -> miss_t
+    miss_t
+        yes ->
+            "usage: flow_test <file_or_dir> [--flowc <path>] [--json]" -> debug.fail
+    flowc_arg -> resolve_flowc -> flowc_bin
+    target -> fs.is_dir | false -> is_d
+    [""] -> collections.remove_last -> set files
+    is_d
+        yes ->
+            target -> fs.read_dir -> rres
+            rres -> result.is_ok -> rok
+            rok == false
+                yes ->
+                    "failed to read test directory: " -> text.append target -> debug.fail
+            rres -> result.unwrap -> entries
+            entries -> collections.count -> ec
+            0 -> set ei
+            loop ec
+                entries -> collections.at ei | "" -> ent
+                ent -> is_test_file -> ok_t
+                ok_t
+                    yes ->
+                        target -> fs.join ent -> full_p
+                        files -> collections.add full_p -> files
+                ei + 1 -> ei
+        no ->
+            target -> fs.is_file | false -> is_f
+            is_f == false
+                yes ->
+                    "test target not found: " -> text.append target -> debug.fail
+            files -> collections.add target -> files
+
+    files -> collections.count -> total
+    total == 0
+        yes ->
+            json_mode
+                yes ->
+                    "{\"passed\":0,\"failed\":0,\"total\":0,\"results\":[]}" -> io.show
+                no ->
+                    "no tests found in " -> text.append target -> io.show
+            "no test files found" -> debug.fail
+
+    "/tmp/flow_test_work" -> set tmp_dir
+    tmp_dir -> fs.exists | false -> old_ex
+    old_ex
+        yes ->
+            tmp_dir -> fs.remove_dir_all -> drop_old
+    tmp_dir -> fs.create_dir_all -> mk_res
+    mk_res -> result.is_ok -> mk_ok
+    mk_ok == false
+        yes ->
+            "failed to create temp directory: " -> text.append tmp_dir -> debug.fail
+
+    0 -> set passed
+    0 -> set failed
+    "" -> set json_items
+    0 -> set fi
+    loop total
+        files -> collections.at fi | "" -> tf
+        run_one flowc_bin tmp_dir fi tf -> err_msg
+        err_msg -> text.is_empty -> is_pass
+        is_pass
+            yes ->
+                passed + 1 -> passed
+                json_mode == false
+                    yes ->
+                        "PASS " -> text.append tf -> io.show
+            no ->
+                failed + 1 -> failed
+                json_mode == false
+                    yes ->
+                        "FAIL " -> text.append tf -> text.append " (" -> text.append err_msg -> text.append ")" -> io.show
+        json_mode
+            yes ->
+                fi > 0
+                    yes ->
+                        json_items -> text.append "," -> json_items
+                tf -> json_escape -> tf_esc
+                err_msg -> json_escape -> err_esc
+                is_pass
+                    yes ->
+                        "{\"file\":\"" -> text.append tf_esc -> text.append "\",\"status\":\"pass\"}" -> item
+                    no ->
+                        "{\"file\":\"" -> text.append tf_esc -> text.append "\",\"status\":\"fail\",\"error\":\"" -> text.append err_esc -> text.append "\"}" -> item
+                json_items -> text.append item -> json_items
+        fi + 1 -> fi
+
+    tmp_dir -> fs.remove_dir_all -> drop_new
+    passed -> convert.to_str -> p_s
+    failed -> convert.to_str -> f_s
+    total -> convert.to_str -> t_s
+    json_mode
+        yes ->
+            "{\"passed\":" -> text.append p_s -> text.append ",\"failed\":" -> text.append f_s -> text.append ",\"total\":" -> text.append t_s -> text.append ",\"results\":[" -> text.append json_items -> text.append "]}" -> io.show
+        no ->
+            "summary: " -> text.append p_s -> text.append " passed, " -> text.append f_s -> text.append " failed, " -> text.append t_s -> text.append " total" -> io.show
+    failed > 0
+        yes ->
+            "test suite failed" -> debug.fail

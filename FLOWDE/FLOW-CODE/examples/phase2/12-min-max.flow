@@ -1,0 +1,8 @@
+use collections
+use io
+
+@main
+    [7, 2, 9, -1, 4] -> collections.min | 0 -> minimum
+    [7, 2, 9, -1, 4] -> collections.max | 0 -> maximum
+    minimum -> io.show
+    maximum -> io.show

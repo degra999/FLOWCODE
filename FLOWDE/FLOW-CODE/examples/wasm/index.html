@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FlowCode WebAssembly Sandbox Demo</title>
+    <style>
+      body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; background: #0f1115; color: #e6e8ec; }
+      h1 { font-size: 1.25rem; margin-bottom: 0.5rem; }
+      p { color: #9aa3b2; font-size: 0.9rem; margin-top: 0; }
+      textarea { width: 100%; height: 220px; font-family: ui-monospace, monospace; font-size: 0.85rem; background: #181b22; color: #e6e8ec; border: 1px solid #2c3340; border-radius: 6px; padding: 0.75rem; box-sizing: border-box; }
+      .row { display: flex; gap: 0.5rem; margin: 0.75rem 0; }
+      button { background: #3b82f6; color: #fff; border: 0; border-radius: 6px; padding: 0.5rem 0.9rem; font-weight: 600; cursor: pointer; }
+      button.secondary { background: #262c38; color: #d5dae3; }
+      pre { background: #12151b; border: 1px solid #2c3340; border-radius: 6px; padding: 0.75rem; min-height: 80px; white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: 0.85rem; }
+    </style>
+  </head>
+  <body>
+    <h1>FlowCode WebAssembly Sandbox Demo</h1>
+    <p>Loads <code>flowcode_wasm.wasm</code> directly in the browser with OS capabilities disabled (<code>CapabilityDenied</code> / status <code>5</code>).</p>
+    <textarea id="src">use io
+
+@add a:int b:int
+    a + b -> back
+
+@main
+    add 20 22 -> total
+    "Hello from WASM: $total" -> io.show</textarea>
+    <div class="row">
+      <button id="run">Run in WASM</button>
+      <button id="test-deny" class="secondary">Test Capability Deny</button>
+    </div>
+    <pre id="out">Loading WASM module…</pre>
+    <script type="module">
+      const out = document.getElementById('out');
+      const srcEl = document.getElementById('src');
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+      const resp = await fetch('./target/wasm32-unknown-unknown/release/flowcode_wasm.wasm');
+      const bytes = await resp.arrayBuffer();
+      const t0 = performance.now();
+      const { instance } = await WebAssembly.instantiate(bytes, {});
+      const ex = instance.exports;
+      out.textContent = `Ready (ABI v${ex.flow_wasm_abi_version()}, ${bytes.byteLength} B, init ${(performance.now() - t0).toFixed(2)} ms)`;
+
+      function runSource(code) {
+        const b = encoder.encode(code);
+        const ptr = ex.flow_wasm_alloc(b.length);
+        new Uint8Array(ex.memory.buffer, ptr, b.length).set(b);
+        const status = ex.flow_wasm_run(ptr, b.length);
+        ex.flow_wasm_free(ptr, b.length);
+        const res = decoder.decode(new Uint8Array(ex.memory.buffer, ex.flow_wasm_result_ptr(), ex.flow_wasm_result_len()));
+        out.textContent = `status=${status}\n${res}`;
+      }
+
+      document.getElementById('run').onclick = () => runSource(srcEl.value);
+      document.getElementById('test-deny').onclick = () => runSource('use fs\nuse io\n@main\n    fs.exists "secret.txt" | false -> io.show\n');
+    </script>
+  </body>
+</html>

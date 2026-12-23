@@ -1,0 +1,27 @@
+use io
+
+#Expr
+    Lit value:int
+    Add left:#Expr right:#Expr
+    Neg inner:#Expr
+
+@eval expr:#Expr
+    expr -> match
+        Lit literal_value ->
+            literal_value -> back
+        Add first_term second_term ->
+            first_term -> eval -> left_result
+            second_term -> eval -> right_result
+            left_result + right_result -> back
+        Neg negated_expr ->
+            negated_expr -> eval -> magnitude
+            0 - magnitude -> back
+
+@main
+    Expr.Lit 10 -> ten
+    Expr.Lit 5 -> five
+    Expr.Add ten five -> sum
+    Expr.Neg sum -> neg_sum
+    Expr.Lit 42 -> forty_two
+    Expr.Add neg_sum forty_two -> expression_tree
+    expression_tree -> eval -> io.show

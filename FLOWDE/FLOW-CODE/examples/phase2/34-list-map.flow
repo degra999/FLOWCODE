@@ -1,0 +1,8 @@
+use io
+
+@scale value:int factor:int
+    value * factor -> back
+
+@main
+    [1, 2, 3, 4] | map call scale 10 -> scaled
+    scaled -> io.show

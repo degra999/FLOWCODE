@@ -1,0 +1,120 @@
+use fs
+use io
+use sys
+use result
+
+@main
+    sys.args -> args
+    args -> collections.at 0 | "read" -> op
+    args -> collections.at 1 | "ok.txt" -> a1
+    args -> collections.at 2 | "ok2.txt" -> a2
+    op == "exists"
+        yes ->
+            a1 -> fs.exists -> r
+            r -> result.is_ok -> ok
+            ok
+                yes ->
+                    "OK" -> io.show
+                no ->
+                    "DENIED" -> io.show
+                    1 -> sys.exit
+    op == "is_file"
+        yes ->
+            a1 -> fs.is_file -> r
+            r -> result.is_ok -> ok
+            ok
+                yes ->
+                    "OK" -> io.show
+                no ->
+                    "DENIED" -> io.show
+                    1 -> sys.exit
+    op == "is_dir"
+        yes ->
+            a1 -> fs.is_dir -> r
+            r -> result.is_ok -> ok
+            ok
+                yes ->
+                    "OK" -> io.show
+                no ->
+                    "DENIED" -> io.show
+                    1 -> sys.exit
+    op == "metadata"
+        yes ->
+            a1 -> fs.metadata -> r
+            r -> result.is_ok -> ok
+            ok
+                yes ->
+                    "OK" -> io.show
+                no ->
+                    "DENIED" -> io.show
+                    1 -> sys.exit
+    op == "remove"
+        yes ->
+            a1 -> fs.remove -> r
+            r -> result.is_ok -> ok
+            ok
+                yes ->
+                    "OK" -> io.show
+                no ->
+                    "DENIED" -> io.show
+                    1 -> sys.exit
+    op == "rename"
+        yes ->
+            a1 -> fs.rename a2 -> r
+            r -> result.is_ok -> ok
+            ok
+                yes ->
+                    "OK" -> io.show
+                no ->
+                    "DENIED" -> io.show
+                    1 -> sys.exit
+    op == "mkdir"
+        yes ->
+            a1 -> fs.create_dir_all -> r
+            r -> result.is_ok -> ok
+            ok
+                yes ->
+                    "OK" -> io.show
+                no ->
+                    "DENIED" -> io.show
+                    1 -> sys.exit
+    op == "rmdir"
+        yes ->
+            a1 -> fs.remove_dir_all -> r
+            r -> result.is_ok -> ok
+            ok
+                yes ->
+                    "OK" -> io.show
+                no ->
+                    "DENIED" -> io.show
+                    1 -> sys.exit
+    op == "read"
+        yes ->
+            a1 -> fs.read -> r
+            r -> result.is_ok -> ok
+            ok
+                yes ->
+                    "OK" -> io.show
+                no ->
+                    "DENIED" -> io.show
+                    1 -> sys.exit
+    op == "write"
+        yes ->
+            "x" -> fs.write a1 -> r
+            r -> result.is_ok -> ok
+            ok
+                yes ->
+                    "OK" -> io.show
+                no ->
+                    "DENIED" -> io.show
+                    1 -> sys.exit
+    op == "read_dir"
+        yes ->
+            a1 -> fs.read_dir -> r
+            r -> result.is_ok -> ok
+            ok
+                yes ->
+                    "OK" -> io.show
+                no ->
+                    "DENIED" -> io.show
+                    1 -> sys.exit

@@ -1,0 +1,8 @@
+use io
+use convert
+use text
+use self::sub::child
+@main
+    child.compute 5 -> v
+    v -> convert.to_str -> vs
+    "modpaths=" -> text.append vs -> io.show

@@ -1,0 +1,11 @@
+// FloworkOS 64-bit IDT & Exception/Interrupt Handler Milestone (Phase 7D.5 layer 1).
+// Installs a 256-entry 64-bit IDT (#DE, #BP, #GP, #PF), loads IDTR with lidt,
+// triggers `int 3` (#BP), prints "IDT_OK\n" from inside the ISR, returns via iretq,
+// then prints "AFTER_IRETQ\n" on COM1 (0x3F8) and halts.
+@no_std
+@kernel
+    cpu.cli
+    port.out_u8 0x3F8 "FloworkOS\n"
+    idt.selftest
+    port.out_u8 0x3F8 "AFTER_IRETQ\n"
+    cpu.hlt

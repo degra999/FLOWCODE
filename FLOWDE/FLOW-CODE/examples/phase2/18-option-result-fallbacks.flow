@@ -1,0 +1,9 @@
+use collections
+use io
+use math
+
+@main
+    [1, 2] -> collections.find 2 | 99 -> io.show
+    [1, 2] -> collections.find 9 | 99 -> io.show
+    5 -> math.clamp 0 10 | 99 -> io.show
+    10 -> math.clamp 5 0 | 99 -> io.show

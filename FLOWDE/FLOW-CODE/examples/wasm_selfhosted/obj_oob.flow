@@ -1,0 +1,5 @@
+use io
+
+@main
+    wasm_obj.new 1 2 -> o
+    wasm_obj.get o 5 -> io.show

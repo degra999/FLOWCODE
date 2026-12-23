@@ -1,0 +1,11 @@
+// FloworkOS Bitmap Physical Page Allocator Milestone (Phase 7D.5 layer 2).
+// Boots with IDT selftest (layer 1) then verifies 128 x 4 KiB frame bitmap PMM:
+// alloc, free, frame reuse, double-free rejection, unaligned & OOB free rejection.
+@no_std
+@kernel
+    cpu.cli
+    port.out_u8 0x3F8 "FloworkOS\n"
+    idt.selftest
+    pmm.selftest
+    port.out_u8 0x3F8 "KERNEL_L2_OK\n"
+    cpu.hlt

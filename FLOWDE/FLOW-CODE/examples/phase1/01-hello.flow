@@ -1,0 +1,5 @@
+use io
+
+@main
+    "Halo FlowCode" -> greeting
+    greeting -> io.show

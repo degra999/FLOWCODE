@@ -1,0 +1,22 @@
+use io
+
+@main
+    wasm_map.new 2 -> m
+    wasm_map.len m -> io.show
+    wasm_map.set m 10 100 -> _
+    wasm_map.set m 20 200 -> _
+    wasm_map.set m 30 300 -> _
+    wasm_map.set m 40 400 -> _
+    wasm_map.set m 50 500 -> _
+    wasm_map.len m -> io.show
+    wasm_map.has m 30 -> io.show
+    wasm_map.has m 99 -> io.show
+    wasm_map.get m 30 -> io.show
+    wasm_map.set m 30 333 -> _
+    wasm_map.get m 30 -> io.show
+    wasm_map.del m 20 -> io.show
+    wasm_map.del m 20 -> io.show
+    wasm_map.has m 20 -> io.show
+    wasm_map.len m -> io.show
+    wasm_map.get m 50 -> io.show
+    "WASM_W36_MAP_OK" -> io.show

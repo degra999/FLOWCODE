@@ -1,0 +1,12 @@
+use collections
+use io
+@main
+    collections.list_new -> collections.add 2 -> original
+    original -> collections.add 3 -> back_added
+    back_added -> collections.prepend 1 -> both_ends_added
+    both_ends_added -> collections.remove_first -> front_removed
+    both_ends_added -> collections.remove_last -> back_removed
+    original -> io.show
+    both_ends_added -> io.show
+    front_removed -> io.show
+    back_removed -> io.show

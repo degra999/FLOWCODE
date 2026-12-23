@@ -1,0 +1,84 @@
+use io
+use text
+use collections
+use option
+use result
+use sys
+use mem
+use debug
+
+#Point
+    x:int
+    y:int
+
+@find_first_even nums:list<int>
+    nums -> loop n -> found
+        n % 2 -> rem
+        rem == 0
+            yes ->
+                stop n
+    found -> back
+
+@search_count limit:int target:int
+    0 -> set i
+    loop limit -> hit
+        i == target
+            yes ->
+                stop i
+        i + 1 -> i
+    hit -> back
+
+@run_slow_check
+    ["/bin/sleep", "2"] -> cmd
+    cmd -> sys.run_timeout 150 | fail err
+        err -> io.show
+        1 -> back
+    0 -> back
+
+@main
+    // #011: exit loop with value (Some on stop <val>, None on exhaustion)
+    [1, 3, 5, 8, 9] -> find_first_even -> opt_even
+    opt_even -> option.unwrap -> even_val
+    [1, 3, 5] -> find_first_even -> opt_miss
+    opt_miss -> option.is_none -> miss_is_none
+    search_count 5 3 -> opt_hit
+    opt_hit -> option.unwrap -> hit_val
+    search_count 3 9 -> opt_nohit
+    opt_nohit -> option.is_none -> nohit_is_none
+    "011:even=$even_val,miss=$miss_is_none,hit=$hit_val,nohit=$nohit_is_none" -> io.show
+
+    // #033: format specifiers + field access in format strings
+    42 -> n
+    255 -> hx
+    10 -> bn
+    64 -> oc
+    "hi" -> s
+    Point 7 11 -> pt
+    "033:x=${hx:x},X=${hx:X},b=${bn:b},o=${oc:o},z=${n:04},zx=${hx:04x},r=${n:5},l=${n:<5},sr=${s:5},sl=${s:<5},pt=${pt.x}:${pt.y}" -> io.show
+
+    // #151: default values via mem.default_*
+    mem.default_int -> di
+    mem.default_float -> df
+    mem.default_bool -> db
+    mem.default_string -> ds
+    mem.default_list -> dl
+    mem.default_option -> do_opt
+    dl -> collections.count -> dl_len
+    do_opt -> option.is_none -> do_none
+    "151:i=$di,f=$df,b=$db,s=[$ds],l=$dl_len,o=$do_none" -> io.show
+
+    // #155: mem.take swaps mutable binding with its type default
+    99 -> set mv
+    mv -> mem.take -> old_mv
+    "hello" -> set ms
+    mem.take ms -> old_ms
+    true -> set mb
+    mb -> mem.take -> old_mb
+    "155:i=$old_mv->$mv,s=$old_ms->[$ms],b=$old_mb->$mb" -> io.show
+
+    // #177: bounded sys.run_timeout (fast success + timeout error)
+    ["/bin/echo", "ok"] -> fast_cmd
+    fast_cmd -> sys.run_timeout 2000 -> result.unwrap -> fast_out
+    fast_out.stdout -> text.trim -> fast_txt
+    "177:fast=$fast_txt" -> io.show
+    run_slow_check -> io.show

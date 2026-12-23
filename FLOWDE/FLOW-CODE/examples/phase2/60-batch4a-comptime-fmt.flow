@@ -1,0 +1,80 @@
+// Batch B4a: #004 const, #018 alias, #034 fmt.write/fmt.format,
+// #045 comptime.include_str, #046 comptime.env, #047 comptime string concat
+use io
+use fs
+use text
+use collections
+use convert
+use math
+use result
+use fmt
+
+// #018 Type aliases (primitives, nested alias, generics, struct ref)
+alias UserId = int
+alias Label = string
+alias IdList = list<UserId>
+alias RecRef = #Record
+
+// #004 Typed compile-time constants (int precedence, forward ref, float, bool, string)
+const TOTAL:int = BASE + SCALE * 3 - 4 / 2
+const BASE:int = 10
+const SCALE:UserId = 4
+const RATIO:float = 1.5
+const ENABLED:bool = true
+const PREFIX:Label = "FC"
+// #047 Compile-time string literal concatenation ('+' and comptime.concat)
+const FULL_TAG:string = PREFIX + "-" + "B4A"
+const JOINED:string = comptime.concat "[" FULL_TAG "]"
+// #045 Embed external file at compile time (project-confined, <= 64 KiB)
+const BANNER:string = comptime.include_str "b4a_banner.txt"
+// #046 Read allowlisted compile-time env variable (with default)
+const BUILD_TAG:string = comptime.env "FLOW_BUILD_TAG" "dev"
+
+#Record
+    id:UserId
+    name:Label
+
+@sum_ids ids:IdList
+    0 -> set acc
+    ids -> loop x
+        acc + x -> acc
+    acc -> back
+
+@describe rec:RecRef
+    "desc=$FULL_TAG#${rec.id}:${rec.name}" -> io.show
+    rec.id -> back
+
+@main
+    "total=$TOTAL" -> io.show
+    "ratio=$RATIO" -> io.show
+    "enabled=$ENABLED" -> io.show
+    "full=${FULL_TAG}" -> io.show
+    "joined=$JOINED" -> io.show
+    "env=$BUILD_TAG" -> io.show
+    BANNER -> text.trim -> btrim
+    "banner=$btrim" -> io.show
+
+    [1, 2, TOTAL] -> sum_ids -> s
+    "sum_ids=$s" -> io.show
+    Record BASE PREFIX -> describe -> rid
+    "rid=$rid" -> io.show
+
+    // #034 fmt.format (direct, piped in-place, and piped to new binding) + fmt.write
+    BASE -> set base_v
+    TOTAL -> set total_v
+    "" -> set buf
+    fmt.format buf "A=${base_v:04x};"
+    buf -> fmt.format "B=$FULL_TAG"
+    "fmt_buf=$buf" -> io.show
+    fmt.format buf ";C=${total_v:04x}" -> buf2
+    "fmt_buf2=$buf2" -> io.show
+
+    "/tmp/flow_b4a_out.txt" -> set out_path
+    fs.open out_path "w" -> result.unwrap -> wh
+    fmt.write wh "${JOINED}:${total_v:04x}\n" -> result.unwrap -> wn
+    fs.close wh -> result.unwrap -> _
+    "wrote=$wn" -> io.show
+    out_path -> fs.read -> result.unwrap -> text.trim -> rd
+    "read=$rd" -> io.show
+    out_path -> fs.remove -> result.unwrap -> _
+    "BATCH4A_OK" -> io.show

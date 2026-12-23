@@ -1,0 +1,13 @@
+use collections
+use debug
+use io
+#Point
+    x:int
+    label:string
+@main
+    Point 2 "b" -> high
+    Point 1 "a" -> low
+    collections.set_new -> collections.set_add high -> collections.set_add low -> collections.set_add high -> points
+    points -> collections.set_contains low -> io.show
+    points -> collections.set_values -> debug.format -> io.show
+    points -> collections.set_remove high -> collections.set_values -> debug.format -> io.show

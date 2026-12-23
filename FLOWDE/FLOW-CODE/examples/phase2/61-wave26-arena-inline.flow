@@ -1,0 +1,93 @@
+// Wave 26: Phase 8 Step 8.7 (opt-in mem.arena_*) + Phase 8 Step 8.5 (small-function leaf inlining)
+
+@mix x:int y:int
+    x * 3 + y - 1 -> r
+    r -> back
+
+@is_pos n:int
+    n > 0 -> b
+    b -> back
+
+@is_neg n:int
+    0 - n -> r
+    r -> back
+
+@check_inline
+    0 -> set acc
+    1 -> set i
+    loop 100
+        i * 2 -> y
+        mix i y -> v
+        acc + v -> acc
+        i + 1 -> i
+    is_pos 4 -> p1
+    is_pos 0 -> p2
+    is_neg 7 -> ng
+    acc -> convert.to_str -> acc_s
+    "sum=" -> text.append acc_s -> io.show
+    p1 -> convert.to_str -> p1_s
+    p2 -> convert.to_str -> p2_s
+    "pos=" -> text.append p1_s -> text.append ":" -> text.append p2_s -> io.show
+    ng -> convert.to_str -> ng_s
+    "neg=" -> text.append ng_s -> io.show
+
+@main
+    // 1. Arena lifecycle: new -> alloc (8-byte aligned) -> used -> reset -> alloc -> free
+    mem.arena_new 4096 -> r_new
+    r_new -> result.is_ok -> ok_new
+    r_new -> result.unwrap -> h
+    ok_new -> convert.to_str -> ok_new_s
+    h -> convert.to_str -> h_s
+    "arena_new=" -> text.append ok_new_s -> text.append ":" -> text.append h_s -> io.show
+
+    mem.arena_alloc h 13 -> r_a1
+    r_a1 -> result.unwrap -> p1
+    mem.arena_used h -> r_u1
+    r_u1 -> result.unwrap -> u1
+    mem.arena_alloc h 24 -> r_a2
+    r_a2 -> result.unwrap -> p2
+    mem.arena_used h -> r_u2
+    r_u2 -> result.unwrap -> u2
+    p2 - p1 -> diff
+    u1 -> convert.to_str -> u1_s
+    u2 -> convert.to_str -> u2_s
+    diff -> convert.to_str -> diff_s
+    "alloc=" -> text.append u1_s -> text.append ":" -> text.append u2_s -> text.append ":" -> text.append diff_s -> io.show
+
+    mem.arena_reset h -> r_rst
+    r_rst -> result.is_ok -> ok_rst
+    mem.arena_used h -> r_u3
+    r_u3 -> result.unwrap -> u3
+    mem.arena_alloc h 8 -> r_a3
+    r_a3 -> result.unwrap -> p3
+    p3 == p1 -> same_ptr
+    ok_rst -> convert.to_str -> ok_rst_s
+    u3 -> convert.to_str -> u3_s
+    same_ptr -> convert.to_str -> sp_s
+    "reset=" -> text.append ok_rst_s -> text.append ":" -> text.append u3_s -> text.append ":" -> text.append sp_s -> io.show
+
+    // 2. Error paths: zero cap, over capacity, negative size, free + stale handle + double free
+    mem.arena_new 0 -> r_bad_cap
+    r_bad_cap -> result.is_err -> e_cap
+    mem.arena_alloc h 5000 -> r_ooc
+    r_ooc -> result.is_err -> e_ooc
+    0 - 4 -> neg4
+    mem.arena_alloc h neg4 -> r_neg
+    r_neg -> result.is_err -> e_neg
+    mem.arena_free h -> r_free
+    r_free -> result.is_ok -> ok_free
+    mem.arena_used h -> r_stale
+    r_stale -> result.is_err -> e_stale
+    mem.arena_free h -> r_dfree
+    r_dfree -> result.is_err -> e_dfree
+    e_cap -> convert.to_str -> ec_s
+    e_ooc -> convert.to_str -> eo_s
+    e_neg -> convert.to_str -> en_s
+    ok_free -> convert.to_str -> of_s
+    e_stale -> convert.to_str -> es_s
+    e_dfree -> convert.to_str -> ed_s
+    "errs=" -> text.append ec_s -> text.append ":" -> text.append eo_s -> text.append ":" -> text.append en_s -> text.append ":" -> text.append of_s -> text.append ":" -> text.append es_s -> text.append ":" -> text.append ed_s -> io.show
+
+    // 3. Leaf inlining check
+    check_inline
+    "WAVE26_OK" -> io.show

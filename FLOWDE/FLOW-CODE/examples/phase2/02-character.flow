@@ -1,0 +1,11 @@
+use char
+use io
+
+@main
+    0 - 1 -> missing
+    "é" -> char.is_alphabetic -> io.show
+    "٧" -> char.is_numeric -> io.show
+    "　" -> char.is_whitespace -> io.show
+    "A" -> char.is_uppercase -> io.show
+    "ß" -> char.is_lowercase -> io.show
+    "8" -> char.digit_value | missing -> io.show

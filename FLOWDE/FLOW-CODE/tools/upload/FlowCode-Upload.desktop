@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Upload FlowCode to GitHub
+Comment=Upload the local FlowCode snapshot to the configured GitHub repository
+Path=/home/mrflow/Projects/FlowCode
+Exec=x-terminal-emulator -e /bin/bash /home/mrflow/Projects/FlowCode/run-upload.sh
+Terminal=false
+Categories=Development;

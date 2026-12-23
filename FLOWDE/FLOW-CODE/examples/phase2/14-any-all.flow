@@ -1,0 +1,14 @@
+use collections
+use io
+
+@main
+    [false, true, false] -> collections.any -> has_true
+    [true, true, false] -> collections.all -> all_true
+    collections.list_new -> collections.add false -> seeded
+    seeded -> collections.clear -> empty
+    empty -> collections.any -> empty_any
+    empty -> collections.all -> empty_all
+    has_true -> io.show
+    all_true -> io.show
+    empty_any -> io.show
+    empty_all -> io.show

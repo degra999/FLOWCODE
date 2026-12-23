@@ -1,0 +1,6 @@
+use io
+
+@main
+    wasm_map.new 4 -> m
+    wasm_map.set m 1 10 -> _
+    wasm_map.get m 2 -> io.show

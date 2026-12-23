@@ -1,0 +1,102 @@
+{
+  "scopeName": "source.flowcode",
+  "name": "FlowCode",
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#declarations"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#operators"
+    },
+    {
+      "include": "#constants"
+    },
+    {
+      "include": "#functions"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.flowcode",
+          "match": "//.*$"
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.flowcode",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.flowcode",
+          "match": "\\\\(?:[\"\\\\nrt$])"
+        },
+        {
+          "name": "variable.other.interpolation.flowcode",
+          "match": "\\$[A-Za-z_][A-Za-z0-9_]*"
+        },
+        {
+          "name": "invalid.illegal.escape.flowcode",
+          "match": "\\\\."
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "name": "storage.type.function.flowcode",
+          "match": "@[_A-Za-z][_A-Za-z0-9]*"
+        },
+        {
+          "name": "entity.name.type.struct.flowcode",
+          "match": "#[_A-Za-z][_A-Za-z0-9]*"
+        }
+      ]
+    },
+    "keywords": {
+      "name": "keyword.control.flowcode",
+      "match": "\\b(?:use|set|yes|no|loop|stop|next|back|fail)\\b"
+    },
+    "types": {
+      "name": "storage.type.flowcode",
+      "match": "\\b(?:int|float|bool|string|unit|list|map|Option|Result)\\b"
+    },
+    "numbers": {
+      "name": "constant.numeric.flowcode",
+      "match": "(?<![A-Za-z0-9_])\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?"
+    },
+    "operators": {
+      "name": "keyword.operator.flowcode",
+      "match": "->|\\|\\s*(?:fail|filter_map|filter|map|map_err|and_then|call|propagate)\\b|==|!=|<=|>=|[+*/%<>.-]|\\b(?:and|or|not)\\b"
+    },
+    "constants": {
+      "name": "constant.language.boolean.flowcode",
+      "match": "\\b(?:true|false)\\b"
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "support.function.flowcode",
+          "match": "\\b(?:io|fs|text|collections|convert|math|sys)\\.[A-Za-z_][A-Za-z0-9_]*"
+        }
+      ]
+    }
+  }
+}

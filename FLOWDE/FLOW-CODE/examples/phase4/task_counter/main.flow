@@ -1,0 +1,32 @@
+use io
+
+#CounterState
+    total:int
+    done:int
+
+@initial_state
+    CounterState 0 0 -> back
+
+@add_task state:#CounterState
+    state.total + 1 -> next_total
+    CounterState next_total state.done -> back
+
+@complete_task state:#CounterState
+    state.done < state.total
+        yes ->
+            state.done + 1 -> next_done
+            CounterState state.total next_done -> back
+    state -> back
+
+@summary_text state:#CounterState
+    state.total -> total
+    state.done -> done
+    total - done -> remaining
+    "total=$total done=$done remaining=$remaining" -> back
+
+@main
+    initial_state -> empty
+    empty -> add_task -> first_added
+    first_added -> add_task -> second_added
+    second_added -> complete_task -> after_complete
+    after_complete -> summary_text -> io.show

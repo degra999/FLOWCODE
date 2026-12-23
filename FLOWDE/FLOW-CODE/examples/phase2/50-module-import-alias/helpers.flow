@@ -1,0 +1,2 @@
+@double value:int
+    value * 2 -> back

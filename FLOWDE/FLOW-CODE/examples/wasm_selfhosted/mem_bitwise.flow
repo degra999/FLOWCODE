@@ -1,0 +1,21 @@
+// Wave 32 Phase 6: self-hosted WASM bitwise ops & bounds-checked linear-memory heap
+
+@main
+    12 & 10 -> r_and
+    12 bor 10 -> r_or
+    12 ^ 10 -> r_xor
+    3 << 4 -> r_shl
+    64 >> 2 -> r_shr
+    r_and -> io.show
+    r_or -> io.show
+    r_xor -> io.show
+    r_shl -> io.show
+    r_shr -> io.show
+    wasm_mem.alloc 4 -> ptr
+    wasm_mem.store_i64 ptr 0 111 -> _
+    wasm_mem.store_i64 ptr 3 999 -> _
+    wasm_mem.load_i64 ptr 0 -> v0
+    wasm_mem.load_i64 ptr 3 -> v3
+    v0 + v3 -> total
+    total -> io.show
+    "WASM_W32_OK" -> io.show

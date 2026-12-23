@@ -1,0 +1,9 @@
+use collections
+use io
+
+@main
+    [1, 2, 3, 4, 5] -> original
+    original -> collections.take 3 | [0] -> first_three
+    original -> collections.skip 2 | [0] -> after_two
+    first_three -> io.show
+    after_two -> io.show

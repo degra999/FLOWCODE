@@ -1,0 +1,20 @@
+@main
+    wasm_list.new 2 -> xs
+    wasm_list.push xs 10 -> l1
+    l1 -> io.show
+    wasm_list.push xs 20 -> l2
+    l2 -> io.show
+    // 3rd push triggers automatic 2x growth and element copy
+    wasm_list.push xs 30 -> l3
+    l3 -> io.show
+    wasm_list.push xs 40 -> l4
+    wasm_list.len xs -> ln
+    ln -> io.show
+    wasm_list.get xs 0 -> g0
+    g0 -> io.show
+    wasm_list.get xs 2 -> g2
+    g2 -> io.show
+    wasm_list.set xs 1 99 -> s1
+    wasm_list.get xs 1 -> g1
+    g1 -> io.show
+    "WASM_W34_LIST_OK" -> io.show

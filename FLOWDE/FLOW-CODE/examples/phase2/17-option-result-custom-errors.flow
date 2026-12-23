@@ -1,0 +1,9 @@
+use collections
+use io
+use math
+use option
+use result
+
+@main
+    [13, 17, 29] -> collections.find 17 -> option.expect "requested value is missing" -> io.show
+    6 -> math.clamp 0 10 -> result.expect "configured range is invalid" -> io.show

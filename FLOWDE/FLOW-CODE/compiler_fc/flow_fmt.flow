@@ -1,0 +1,288 @@
+// Pure-FlowCode standalone formatter (matches src/formatter.rs canonical 4-space indentation rules).
+// Zero Rust dependency once compiled with unified native `flowc`.
+//
+// Usage:
+//   flow_fmt <file.flow>              (format in-place)
+//   flow_fmt --write <file.flow>      (format in-place)
+//   flow_fmt --check <file.flow>      (exit 0 if formatted, 1 if diff needed)
+//   flow_fmt --stdout <file.flow>     (print formatted output to stdout)
+
+use io
+use fs
+use text
+use collections
+use convert
+use result
+use sys
+use debug
+
+@empty_ints
+    [] -> list_val
+    list_val -> collections.clear -> out
+    out -> back
+
+@empty_strs
+    [] -> list_val
+    list_val -> collections.clear -> out
+    out -> back
+
+@strip_cr s:string
+    s -> text.ends_with "\r" -> has_cr
+    has_cr
+        yes ->
+            s -> text.remove_last -> back
+    s -> back
+
+@measure_indent line:string
+    line -> text.bytes -> bs
+    bs -> collections.count -> blen
+    0 -> set cols
+    0 -> set i
+    true -> set in_ws
+    loop blen
+        in_ws
+            yes ->
+                bs -> collections.at i | 0 -> b
+                b == 32
+                    yes ->
+                        cols + 1 -> cols
+                    no ->
+                        b == 9
+                            yes ->
+                                cols + 4 -> cols
+                            no ->
+                                false -> in_ws
+        i + 1 -> i
+    cols -> back
+
+@abs_diff a:int b:int
+    a >= b
+        yes ->
+            a - b -> back
+    b - a -> back
+
+@sort_ints_asc vals:list<int>
+    vals -> collections.count -> n
+    empty_ints -> set out
+    0 -> set i
+    loop n
+        vals -> collections.at i | 0 -> v
+        out -> collections.add v -> out
+        i + 1 -> i
+    n < 2
+        yes ->
+            out -> back
+    // Insertion sort (distinct indent level count is tiny)
+    0 -> set p
+    loop n
+        empty_ints -> set next_out
+        out -> collections.at p | 0 -> key
+        false -> set inserted
+        0 -> set j
+        loop p
+            out -> collections.at j | 0 -> cur
+            inserted == false
+                yes ->
+                    key < cur
+                        yes ->
+                            next_out -> collections.add key -> next_out
+                            true -> inserted
+            next_out -> collections.add cur -> next_out
+            j + 1 -> j
+        inserted == false
+            yes ->
+                next_out -> collections.add key -> next_out
+        p + 1 -> set tail_i
+        n - tail_i -> tail_n
+        loop tail_n
+            out -> collections.at tail_i | 0 -> tv
+            next_out -> collections.add tv -> next_out
+            tail_i + 1 -> tail_i
+        next_out -> out
+        p + 1 -> p
+    out -> back
+
+@canonical_indent_for indent:int levels:list<int>
+    levels -> collections.count -> n
+    n == 0
+        yes ->
+            0 -> back
+    // Exact match first
+    0 -> set i
+    loop n
+        levels -> collections.at i | 0 -> lv
+        lv == indent
+            yes ->
+                i * 4 -> back
+        i + 1 -> i
+    // Nearest known indent level (mirrors src/formatter.rs)
+    levels -> collections.at 0 | 0 -> first_lv
+    indent -> abs_diff first_lv -> set best_diff
+    0 -> set best_idx
+    1 -> set j
+    n - 1 -> rem
+    loop rem
+        levels -> collections.at j | 0 -> lv
+        indent -> abs_diff lv -> d
+        d < best_diff
+            yes ->
+                d -> best_diff
+                j -> best_idx
+        j + 1 -> j
+    best_idx * 4 -> back
+
+@repeat_spaces count:int
+    "" -> set out
+    loop count
+        out -> text.append " " -> out
+    out -> back
+
+@join_lines lines:list<string>
+    lines -> collections.count -> n
+    n == 0
+        yes ->
+            "" -> back
+    lines -> collections.at 0 | "" -> out
+    1 -> set i
+    n - 1 -> rem
+    loop rem
+        lines -> collections.at i | "" -> ln
+        out -> text.append "\n" -> text.append ln -> out
+        i + 1 -> i
+    out -> back
+
+@format_flow_source source:string
+    source -> text.split "\n" -> raw_lines
+    raw_lines -> collections.count -> line_cnt
+    // Collect distinct indent levels of non-empty non-comment lines
+    empty_ints -> set raw_levels
+    0 -> set i
+    loop line_cnt
+        raw_lines -> collections.at i | "" -> rline
+        rline -> strip_cr -> line
+        line -> text.trim -> content
+        content -> text.is_empty -> is_emp
+        is_emp == false
+            yes ->
+                content -> text.starts_with "//" -> is_cmt
+                is_cmt == false
+                    yes ->
+                        line -> measure_indent -> ind
+                        raw_levels -> collections.contains ind -> seen
+                        seen == false
+                            yes ->
+                                raw_levels -> collections.add ind -> raw_levels
+        i + 1 -> i
+    raw_levels -> sort_ints_asc -> levels
+    // Format each line
+    empty_strs -> set fmt_lines
+    0 -> set k
+    loop line_cnt
+        raw_lines -> collections.at k | "" -> rline
+        rline -> strip_cr -> line
+        line -> text.trim -> content
+        content -> text.is_empty -> is_emp
+        is_emp
+            yes ->
+                fmt_lines -> collections.add "" -> fmt_lines
+            no ->
+                line -> measure_indent -> ind
+                ind -> canonical_indent_for levels -> canon
+                canon -> repeat_spaces -> pad
+                pad -> text.append content -> formatted_ln
+                fmt_lines -> collections.add formatted_ln -> fmt_lines
+        k + 1 -> k
+    fmt_lines -> join_lines -> joined
+    joined -> text.is_empty -> empty_out
+    empty_out
+        yes ->
+            "" -> back
+    // Collapse all trailing newlines to a single "\n"
+    joined -> set out
+    out -> text.byte_length -> max_trim
+    true -> set trimming
+    loop max_trim
+        trimming
+            yes ->
+                out -> text.ends_with "\n" -> ends_nl
+                ends_nl
+                    yes ->
+                        out -> text.remove_last -> out
+                    no ->
+                        false -> trimming
+    out -> text.append "\n" -> out
+    out -> back
+
+@flow_fmt_usage
+    "usage: flow_fmt [--check|--write|--stdout] <file.flow>" -> debug.fail
+
+@main
+    sys.args -> args
+    args -> collections.count -> argc
+    argc < 1
+        yes ->
+            flow_fmt_usage
+    "" -> set target
+    "write" -> set mode
+    0 -> set i
+    loop argc
+        args -> collections.at i | "" -> arg
+        arg == "--check"
+            yes ->
+                "check" -> mode
+            no ->
+                arg == "--write"
+                    yes ->
+                        "write" -> mode
+                    no ->
+                        arg == "--stdout"
+                            yes ->
+                                "stdout" -> mode
+                            no ->
+                                arg -> text.starts_with "-" -> is_flag
+                                is_flag
+                                    yes ->
+                                        flow_fmt_usage
+                                target -> text.is_empty -> need_t
+                                need_t == false
+                                    yes ->
+                                        flow_fmt_usage
+                                arg -> target
+        i + 1 -> i
+    target -> text.is_empty -> no_target
+    no_target
+        yes ->
+            flow_fmt_usage
+    target -> fs.read -> rres
+    rres -> result.is_ok -> rok
+    rok == false
+        yes ->
+            "failed to read file: " -> text.append target -> debug.fail
+    rres -> result.unwrap -> original
+    original -> format_flow_source -> formatted
+    mode == "stdout"
+        yes ->
+            formatted -> text.ends_with "\n" -> has_nl
+            has_nl
+                yes ->
+                    formatted -> text.remove_last -> io.show
+                no ->
+                    formatted -> io.show
+        no ->
+            mode == "check"
+                yes ->
+                    original != formatted
+                        yes ->
+                            "needs formatting: " -> text.append target -> debug.fail
+                    target -> text.append ": ok" -> io.show
+                no ->
+                    original != formatted
+                        yes ->
+                            formatted -> fs.write target -> wres
+                            wres -> result.is_ok -> wok
+                            wok == false
+                                yes ->
+                                    "failed to write file: " -> text.append target -> debug.fail
+                            "formatted " -> text.append target -> io.show
+                        no ->
+                            target -> text.append ": unchanged" -> io.show

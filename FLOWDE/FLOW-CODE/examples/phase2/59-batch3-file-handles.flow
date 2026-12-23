@@ -1,0 +1,87 @@
+use io
+use fs
+use text
+use option
+use result
+use sys
+
+@main
+    // #144: path normalization and absolute path detection
+    fs.path_of "a//b/c/" -> result.unwrap -> p1
+    fs.path_of "/" -> result.unwrap -> p2
+    fs.path_of "rel/dir//file.txt" -> result.unwrap -> p3
+    fs.path_is_abs "/etc/hosts" -> abs1
+    fs.path_is_abs "rel/path" -> abs2
+    fs.path_of "" -> result.is_err -> bad_path_err
+    "144:p1=$p1,p2=$p2,p3=$p3,abs1=$abs1,abs2=$abs2,bad=$bad_path_err" -> io.show
+
+    // #139/#140/#141: open, write_chunk, flush_handle, close
+    fs.open "b3_data.txt" "w" -> result.unwrap -> wh
+    fs.write_chunk wh "alpha\r\nbeta\ngamma" -> result.unwrap -> nw1
+    fs.flush_handle wh -> result.unwrap -> _
+    fs.close wh -> result.unwrap -> _
+
+    // Append mode "a"
+    fs.open "b3_data.txt" "a" -> result.unwrap -> ah
+    fs.write_chunk ah "\ndelta" -> result.unwrap -> nw2
+    fs.close ah -> result.unwrap -> _
+
+    // Read line mode "r" (handles CRLF, LF, final line without newline, and EOF None)
+    fs.open "b3_data.txt" "r" -> result.unwrap -> rh
+    fs.read_line rh -> result.unwrap -> l1o
+    fs.read_line rh -> result.unwrap -> l2o
+    fs.read_line rh -> result.unwrap -> l3o
+    fs.read_line rh -> result.unwrap -> l4o
+    fs.read_line rh -> result.unwrap -> l5o
+    l1o -> option.unwrap -> l1
+    l2o -> option.unwrap -> l2
+    l3o -> option.unwrap -> l3
+    l4o -> option.unwrap -> l4
+    l5o -> option.is_none -> l5_eof
+    fs.close rh -> result.unwrap -> _
+    "141l:nw1=$nw1,nw2=$nw2,l1=$l1,l2=$l2,l3=$l3,l4=$l4,eof=$l5_eof" -> io.show
+
+    // Large write (>4 KiB) + read_chunk across buffer boundary
+    fs.open "b3_big.txt" "w" -> result.unwrap -> bh
+    0 -> set bi
+    loop 500
+        fs.write_chunk bh "0123456789" -> result.unwrap -> _
+        bi + 1 -> bi
+    fs.close bh -> result.unwrap -> _
+    fs.open "b3_big.txt" "r" -> result.unwrap -> br
+    fs.read_chunk br 2048 -> result.unwrap -> c1
+    fs.read_chunk br 4096 -> result.unwrap -> c2
+    fs.read_chunk br 100 -> result.unwrap -> c3
+    c1 -> text.byte_length -> n1
+    c2 -> text.byte_length -> n2
+    c3 -> text.byte_length -> n3
+    fs.close br -> result.unwrap -> _
+    "141c:n1=$n1,n2=$n2,n3=$n3" -> io.show
+
+    // Mode "wx" fails if file already exists, succeeds if new
+    fs.open "b3_data.txt" "wx" -> result.is_err -> wx_dup_err
+    fs.open "b3_excl.txt" "wx" -> result.unwrap -> xh
+    fs.write_chunk xh "excl" -> result.unwrap -> _
+    fs.close xh -> result.unwrap -> _
+
+    // Invalid mode, closed handle, mode "rw", write on "r", read on "w"
+    fs.open "b3_data.txt" "z" -> result.is_err -> inv_mode_err
+    fs.read_chunk rh 10 -> result.is_err -> closed_err
+    fs.open "b3_rw.txt" "rw" -> result.unwrap -> rwh
+    fs.write_chunk rwh "xy" -> result.unwrap -> _
+    fs.flush_handle rwh -> result.unwrap -> _
+    fs.close rwh -> result.unwrap -> _
+    fs.open "b3_data.txt" "r" -> result.unwrap -> ro
+    fs.write_chunk ro "no" -> result.is_err -> w_on_r_err
+    fs.close ro -> result.unwrap -> _
+    fs.open "b3_rw.txt" "w" -> result.unwrap -> wo
+    fs.read_chunk wo 4 -> result.is_err -> r_on_w_err
+    fs.close wo -> result.unwrap -> _
+    "140:wxdup=$wx_dup_err,inv=$inv_mode_err,cls=$closed_err,wonr=$w_on_r_err,ronw=$r_on_w_err" -> io.show
+
+    // Cleanup temporary test files created in cwd
+    "b3_data.txt" -> fs.remove -> result.unwrap -> _
+    "b3_big.txt" -> fs.remove -> result.unwrap -> _
+    "b3_excl.txt" -> fs.remove -> result.unwrap -> _
+    "b3_rw.txt" -> fs.remove -> result.unwrap -> _
+    "139:done" -> io.show

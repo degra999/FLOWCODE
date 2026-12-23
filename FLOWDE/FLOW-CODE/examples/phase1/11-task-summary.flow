@@ -1,0 +1,22 @@
+use collections
+use io
+
+#Task
+    score:int
+
+@total_score tasks:list<#Task>
+    0 -> set total
+    tasks -> loop task
+        total + task.score -> total
+    total -> back
+
+@main
+    [Task 8, Task 6] -> tasks
+    tasks -> total_score -> total
+    total -> io.show
+    total >= 14
+        yes ->
+            "target met" -> io.show
+        no ->
+            "target not met" -> io.show
+    [] -> collections.at 0 | "missing" -> io.show

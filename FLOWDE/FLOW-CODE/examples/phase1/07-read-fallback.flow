@@ -1,0 +1,5 @@
+use fs
+use io
+
+@main
+    "notes.txt" -> fs.read | "file unavailable" -> io.show

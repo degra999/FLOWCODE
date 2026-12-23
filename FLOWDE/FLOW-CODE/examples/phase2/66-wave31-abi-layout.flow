@@ -1,0 +1,104 @@
+// Wave 31: #156 mem.size_of/align_of, #202 #[repr(C)] C-ABI struct layout & padding,
+// and #203 #[no_mangle] / #[export_name = "..."] symbol export attributes.
+
+#[repr(C)]
+#CHeader
+    tag: u8
+    code: u32
+    flags: u16
+    ptr_val: u64
+    tail: u8
+
+@packed
+#PackedHdr
+    tag: u8
+    code: u32
+    flags: u16
+
+#PlainBox
+    a: int
+    b: int
+    c: int
+
+#[no_mangle]
+@flow_abi_add a:int b:int
+    a + b -> back
+
+#[export_name = "custom_flow_mul"]
+@mul_impl a:int b:int
+    a * b -> back
+
+@main
+    // #156 primitive & array sizes and alignments
+    mem.size_of u8 -> s_u8
+    mem.size_of u16 -> s_u16
+    mem.size_of u32 -> s_u32
+    mem.size_of u64 -> s_u64
+    mem.size_of int -> s_int
+    mem.size_of float -> s_flt
+    mem.size_of bool -> s_bool
+    mem.size_of char -> s_chr
+    mem.size_of u32[4] -> s_arr
+    s_u8 == 1 -> debug.assert
+    s_u16 == 2 -> debug.assert
+    s_u32 == 4 -> debug.assert
+    s_u64 == 8 -> debug.assert
+    s_int == 8 -> debug.assert
+    s_flt == 8 -> debug.assert
+    s_bool == 1 -> debug.assert
+    s_chr == 4 -> debug.assert
+    s_arr == 16 -> debug.assert
+
+    mem.align_of u8 -> a_u8
+    mem.align_of u16 -> a_u16
+    mem.align_of u32 -> a_u32
+    mem.align_of u64 -> a_u64
+    mem.align_of u32[4] -> a_arr
+    a_u8 == 1 -> debug.assert
+    a_u16 == 2 -> debug.assert
+    a_u32 == 4 -> debug.assert
+    a_u64 == 8 -> debug.assert
+    a_arr == 4 -> debug.assert
+
+    // #202 #[repr(C)] natural alignment & trailing padding (matches GCC x86_64 C ABI)
+    // tag@0 (1) + pad(3), code@4 (4), flags@8 (2) + pad(6), ptr_val@16 (8), tail@24 (1) + pad(7) => size=32, align=8
+    packed.is_repr_c CHeader -> rc_flag
+    rc_flag -> debug.assert
+    packed.is_packed CHeader -> rc_pk
+    rc_pk == false -> debug.assert
+    packed.assert_size CHeader 32 -> _
+    packed.assert_offset CHeader tag 0 -> _
+    packed.assert_offset CHeader code 4 -> _
+    packed.assert_offset CHeader flags 8 -> _
+    packed.assert_offset CHeader ptr_val 16 -> _
+    packed.assert_offset CHeader tail 24 -> _
+    mem.size_of CHeader -> rc_sz
+    mem.align_of CHeader -> rc_al
+    rc_sz == 32 -> debug.assert
+    rc_al == 8 -> debug.assert
+
+    // @packed vs plain struct
+    packed.is_packed PackedHdr -> pk_flag
+    pk_flag -> debug.assert
+    packed.is_repr_c PackedHdr -> pk_rc
+    pk_rc == false -> debug.assert
+    mem.size_of PackedHdr -> pk_sz
+    mem.align_of PackedHdr -> pk_al
+    pk_sz == 7 -> debug.assert
+    pk_al == 1 -> debug.assert
+    mem.size_of PlainBox -> pb_sz
+    mem.align_of PlainBox -> pb_al
+    pb_sz == 24 -> debug.assert
+    pb_al == 8 -> debug.assert
+
+    // #203 #[no_mangle] / #[export_name = "..."]
+    mem.export_name flow_abi_add -> en1
+    en1 == "flow_abi_add" -> debug.assert
+    mem.export_name mul_impl -> en2
+    en2 == "custom_flow_mul" -> debug.assert
+    3 -> flow_abi_add 4 -> r1
+    r1 == 7 -> debug.assert
+    3 -> mul_impl 4 -> r2
+    r2 == 12 -> debug.assert
+
+    "WAVE31_OK" -> io.show

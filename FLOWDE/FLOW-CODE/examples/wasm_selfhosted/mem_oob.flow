@@ -1,0 +1,5 @@
+// Wave 32 Phase 6 negative test: exceeds 64 KiB page 0 heap limit and traps
+
+@main
+    wasm_mem.alloc 5000 -> ptr
+    ptr -> io.show

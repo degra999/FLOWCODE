@@ -1,0 +1,6 @@
+use io
+
+@main
+    "FlowCode" -> name
+    "Hello, $name!" -> greeting
+    greeting -> io.show

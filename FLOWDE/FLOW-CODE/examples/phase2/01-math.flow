@@ -1,0 +1,10 @@
+use io
+use math
+
+@main
+    2 -> math.pow 10 | 0 -> io.show
+    0.5 -> math.pow 3.0 -> io.show
+    4.0 -> math.sqrt -> io.show
+    0.0 -> math.sin -> io.show
+    9 -> math.clamp 0 5 | 0 -> io.show
+    2.0 -> math.is_finite -> io.show

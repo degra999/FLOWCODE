@@ -1,0 +1,18 @@
+use io
+use sys
+use result
+use convert
+
+@main
+    0 -> sys.duration_ms -> result.unwrap -> convert.to_str -> io.show
+    250 -> sys.duration_ms -> result.unwrap -> convert.to_str -> io.show
+    5 -> sys.duration_s -> result.unwrap -> convert.to_str -> io.show
+    2 -> sys.duration_min -> result.unwrap -> convert.to_str -> io.show
+    1 -> sys.duration_hr -> result.unwrap -> convert.to_str -> io.show
+    0 - 1 -> sys.duration_s -> result.is_err -> convert.to_str -> io.show
+    9223372036854775 -> sys.duration_s -> result.is_ok -> convert.to_str -> io.show
+    9223372036854776 -> sys.duration_s -> result.is_err -> convert.to_str -> io.show
+    153722867280912 -> sys.duration_min -> result.is_ok -> convert.to_str -> io.show
+    153722867280913 -> sys.duration_min -> result.is_err -> convert.to_str -> io.show
+    2562047788015 -> sys.duration_hr -> result.is_ok -> convert.to_str -> io.show
+    2562047788016 -> sys.duration_hr -> result.is_err -> convert.to_str -> io.show

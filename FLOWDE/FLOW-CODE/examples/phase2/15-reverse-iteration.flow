@@ -1,0 +1,8 @@
+use collections
+use io
+
+@main
+    [1, 2, 3, 4] -> original
+    original -> collections.reverse -> reversed
+    reversed -> loop value
+        value -> io.show

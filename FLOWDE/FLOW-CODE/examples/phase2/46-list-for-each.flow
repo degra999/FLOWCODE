@@ -1,0 +1,7 @@
+use io
+
+@announce value:int label:string
+    "$label$value" -> io.show
+
+@main
+    [3, 1, 2] | for_each call announce "item="

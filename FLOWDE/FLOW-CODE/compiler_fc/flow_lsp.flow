@@ -1,0 +1,1419 @@
+// Pure-FlowCode native stdio LSP server (JSON-RPC 2.0 with Content-Length framing).
+// Zero Rust dependency once compiled with unified native `flowc`.
+//
+// Usage:
+//   flow_lsp [--flowc <path>]
+//
+// Supported methods:
+//   initialize, initialized, shutdown, exit
+//   textDocument/didOpen, textDocument/didChange, textDocument/didClose
+//   textDocument/publishDiagnostics (runs `<flowc> check <tmpfile>` when --flowc provided)
+//   textDocument/formatting (canonical 4-space indentation matching flow_fmt.flow)
+//   textDocument/documentSymbol (@function, #struct, $enum)
+//   textDocument/definition (@function, #struct, $enum)
+//   textDocument/hover (local symbol signatures & core module hints)
+//   textDocument/completion (local symbols & core stdlib modules)
+//
+// Framing uses native `io.ask` for HTTP headers and `io.read_exact` for exact
+// Content-Length body reads, plus `io.write` + `io.flush` for responses.
+
+use io
+use fs
+use text
+use collections
+use convert
+use math
+use option
+use result
+use sys
+use debug
+
+@empty_ints
+    [] -> list_val
+    list_val -> collections.clear -> out
+    out -> back
+
+@empty_strs
+    [] -> list_val
+    list_val -> collections.clear -> out
+    out -> back
+
+@ascii_table
+    ["", "", "", "", "", "", "", "", "", "\t", "\n", "", "", "\r", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", " ", "!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", "+", ",", "-", ".", "/", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", ";", "<", "=", ">", "?", "@", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "[", "\\", "]", "^", "_", "`", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "{", "|", "}", "~", ""] -> tbl
+    tbl -> back
+
+@bytes_range_to_str bs:list<int> start:int len:int tbl:list<string>
+    "" -> set out
+    0 -> set i
+    loop len
+        start + i -> idx
+        bs -> collections.at idx | 0 -> b
+        b >= 0
+            yes ->
+                b < 128
+                    yes ->
+                        tbl -> collections.at b | "" -> ch
+                        out -> text.append ch -> out
+                    no ->
+                        out -> text.append "?" -> out
+        i + 1 -> i
+    out -> back
+
+@json_escape s:string
+    s -> text.replace "\\" "\\\\" -> s1
+    s1 -> text.replace "\"" "\\\"" -> s2
+    s2 -> text.replace "\n" "\\n" -> s3
+    s3 -> text.replace "\r" "\\r" -> s4
+    s4 -> text.replace "\t" "\\t" -> back
+
+@strip_cr s:string
+    s -> text.ends_with "\r" -> has_cr
+    has_cr
+        yes ->
+            s -> text.remove_last -> back
+    s -> back
+
+@parse_nonneg_int s:string
+    s -> text.trim -> t
+    t -> text.bytes -> bs
+    bs -> collections.count -> n
+    0 -> set val
+    false -> set seen_digit
+    0 -> set i
+    loop n
+        bs -> collections.at i | 0 -> b
+        b >= 48
+            yes ->
+                b <= 57
+                    yes ->
+                        b - 48 -> d
+                        val * 10 + d -> val
+                        true -> seen_digit
+                    no ->
+                        seen_digit
+                            yes ->
+                                val -> back
+                            no ->
+                                0 - 1 -> back
+            no ->
+                seen_digit
+                    yes ->
+                        val -> back
+                    no ->
+                        0 - 1 -> back
+        i + 1 -> i
+    seen_digit
+        yes ->
+            val -> back
+    0 - 1 -> back
+
+@is_ascii_lower b:int
+    b >= 97
+        yes ->
+            b <= 122
+                yes ->
+                    true -> back
+    false -> back
+
+@to_lower_byte b:int
+    b >= 65
+        yes ->
+            b <= 90
+                yes ->
+                    b + 32 -> back
+    b -> back
+
+@str_eq a:string b:string
+    a -> text.bytes -> ab
+    b -> text.bytes -> bb
+    ab -> collections.count -> al
+    bb -> collections.count -> bl
+    al != bl
+        yes ->
+            false -> back
+    0 -> set i
+    loop al
+        ab -> collections.at i | 0 -> ca
+        bb -> collections.at i | 0 -> cb
+        ca != cb
+            yes ->
+                false -> back
+        i + 1 -> i
+    true -> back
+
+@str_eq_ci a:string b:string
+    a -> text.bytes -> ab
+    b -> text.bytes -> bb
+    ab -> collections.count -> al
+    bb -> collections.count -> bl
+    al != bl
+        yes ->
+            false -> back
+    0 -> set i
+    loop al
+        ab -> collections.at i | 0 -> ca
+        bb -> collections.at i | 0 -> cb
+        ca -> to_lower_byte -> la
+        cb -> to_lower_byte -> lb
+        la != lb
+            yes ->
+                false -> back
+        i + 1 -> i
+    true -> back
+
+// ----- Minimal byte-indexed JSON parser helpers -----
+
+@json_skip_ws bs:list<int> pos:int
+    bs -> collections.count -> n
+    pos -> set p
+    true -> set go
+    loop n
+        go
+            yes ->
+                p < n
+                    yes ->
+                        bs -> collections.at p | 0 -> b
+                        b == 32
+                            yes ->
+                                p + 1 -> p
+                            no ->
+                                b == 9
+                                    yes ->
+                                        p + 1 -> p
+                                    no ->
+                                        b == 10
+                                            yes ->
+                                                p + 1 -> p
+                                            no ->
+                                                b == 13
+                                                    yes ->
+                                                        p + 1 -> p
+                                                    no ->
+                                                        false -> go
+                    no ->
+                        false -> go
+    p -> back
+
+@json_hex_val b:int
+    b >= 48
+        yes ->
+            b <= 57
+                yes ->
+                    b - 48 -> back
+    b >= 65
+        yes ->
+            b <= 70
+                yes ->
+                    b - 55 -> back
+    b >= 97
+        yes ->
+            b <= 102
+                yes ->
+                    b - 87 -> back
+    0 -> back
+
+@json_read_string bs:list<int> pos:int tbl:list<string>
+    bs -> collections.count -> n
+    pos -> set p
+    p >= n
+        yes ->
+            "" -> back
+    bs -> collections.at p | 0 -> q
+    q != 34
+        yes ->
+            "" -> back
+    p + 1 -> p
+    "" -> set out
+    true -> set go
+    loop n
+        go
+            yes ->
+                p < n
+                    yes ->
+                        bs -> collections.at p | 0 -> b
+                        b == 34
+                            yes ->
+                                false -> go
+                            no ->
+                                b == 92
+                                    yes ->
+                                        p + 1 -> np
+                                        np < n
+                                            yes ->
+                                                bs -> collections.at np | 0 -> esc
+                                                esc == 34
+                                                    yes ->
+                                                        out -> text.append "\"" -> out
+                                                        np + 1 -> p
+                                                    no ->
+                                                        esc == 92
+                                                            yes ->
+                                                                out -> text.append "\\" -> out
+                                                                np + 1 -> p
+                                                            no ->
+                                                                esc == 47
+                                                                    yes ->
+                                                                        out -> text.append "/" -> out
+                                                                        np + 1 -> p
+                                                                    no ->
+                                                                        esc == 110
+                                                                            yes ->
+                                                                                out -> text.append "\n" -> out
+                                                                                np + 1 -> p
+                                                                            no ->
+                                                                                esc == 114
+                                                                                    yes ->
+                                                                                        out -> text.append "\r" -> out
+                                                                                        np + 1 -> p
+                                                                                    no ->
+                                                                                        esc == 116
+                                                                                            yes ->
+                                                                                                out -> text.append "\t" -> out
+                                                                                                np + 1 -> p
+                                                                                            no ->
+                                                                                                esc == 117
+                                                                                                    yes ->
+                                                                                                        np + 3 -> u3
+                                                                                                        np + 4 -> u4
+                                                                                                        bs -> collections.at u3 | 0 -> h3
+                                                                                                        bs -> collections.at u4 | 0 -> h4
+                                                                                                        h3 -> json_hex_val -> v3
+                                                                                                        h4 -> json_hex_val -> v4
+                                                                                                        v3 * 16 + v4 -> cp
+                                                                                                        cp >= 0
+                                                                                                            yes ->
+                                                                                                                cp < 128
+                                                                                                                    yes ->
+                                                                                                                        tbl -> collections.at cp | "" -> uch
+                                                                                                                        out -> text.append uch -> out
+                                                                                                                    no ->
+                                                                                                                        out -> text.append "?" -> out
+                                                                                                        np + 5 -> p
+                                                                                                    no ->
+                                                                                                        tbl -> collections.at esc | "" -> ech
+                                                                                                        out -> text.append ech -> out
+                                                                                                        np + 1 -> p
+                                            no ->
+                                                false -> go
+                                    no ->
+                                        b >= 0
+                                            yes ->
+                                                b < 128
+                                                    yes ->
+                                                        tbl -> collections.at b | "" -> ch
+                                                        out -> text.append ch -> out
+                                                    no ->
+                                                        out -> text.append "?" -> out
+                                        p + 1 -> p
+                    no ->
+                        false -> go
+    out -> back
+
+@json_skip_value bs:list<int> pos:int
+    bs -> collections.count -> n
+    json_skip_ws bs pos -> p
+    p >= n
+        yes ->
+            n -> back
+    bs -> collections.at p | 0 -> b
+    // string
+    b == 34
+        yes ->
+            p + 1 -> p
+            true -> set go
+            loop n
+                go
+                    yes ->
+                        p < n
+                            yes ->
+                                bs -> collections.at p | 0 -> c
+                                c == 92
+                                    yes ->
+                                        p + 2 -> p
+                                    no ->
+                                        c == 34
+                                            yes ->
+                                                p + 1 -> p
+                                                false -> go
+                                            no ->
+                                                p + 1 -> p
+                            no ->
+                                false -> go
+            p -> back
+    // object or array
+    b == 123 -> is_obj
+    b == 91 -> is_arr
+    is_obj or is_arr
+        yes ->
+            0 -> set depth
+            false -> set in_str
+            false -> set esc
+            true -> set go
+            loop n
+                go
+                    yes ->
+                        p < n
+                            yes ->
+                                bs -> collections.at p | 0 -> c
+                                in_str
+                                    yes ->
+                                        esc
+                                            yes ->
+                                                false -> esc
+                                            no ->
+                                                c == 92
+                                                    yes ->
+                                                        true -> esc
+                                                    no ->
+                                                        c == 34
+                                                            yes ->
+                                                                false -> in_str
+                                    no ->
+                                        c == 34
+                                            yes ->
+                                                true -> in_str
+                                            no ->
+                                                c == 123 -> c_open1
+                                                c == 91 -> c_open2
+                                                c_open1 or c_open2
+                                                    yes ->
+                                                        depth + 1 -> depth
+                                                    no ->
+                                                        c == 125 -> c_cl1
+                                                        c == 93 -> c_cl2
+                                                        c_cl1 or c_cl2
+                                                            yes ->
+                                                                depth - 1 -> depth
+                                                                depth == 0
+                                                                    yes ->
+                                                                        false -> go
+                                p + 1 -> p
+                            no ->
+                                false -> go
+            p -> back
+    // primitive (number, true, false, null)
+    true -> set go
+    loop n
+        go
+            yes ->
+                p < n
+                    yes ->
+                        bs -> collections.at p | 0 -> c
+                        c == 44 -> d1
+                        c == 125 -> d2
+                        c == 93 -> d3
+                        c == 32 -> d4
+                        c == 9 -> d5
+                        c == 10 -> d6
+                        c == 13 -> d7
+                        d1 or d2 -> da
+                        d3 or d4 -> db
+                        d5 or d6 -> dc
+                        da or db -> dd
+                        dd or dc -> de
+                        de or d7
+                            yes ->
+                                false -> go
+                            no ->
+                                p + 1 -> p
+                    no ->
+                        false -> go
+    p -> back
+
+// Returns byte index of value for top-level key inside JSON object starting at obj_pos, or -1.
+@json_find_key bs:list<int> obj_pos:int key:string tbl:list<string>
+    bs -> collections.count -> n
+    json_skip_ws bs obj_pos -> p
+    p >= n
+        yes ->
+            0 - 1 -> back
+    bs -> collections.at p | 0 -> ob
+    ob != 123
+        yes ->
+            0 - 1 -> back
+    p + 1 -> p
+    true -> set go
+    loop n
+        go
+            yes ->
+                json_skip_ws bs p -> p
+                p >= n
+                    yes ->
+                        0 - 1 -> back
+                bs -> collections.at p | 0 -> c
+                c == 125
+                    yes ->
+                        0 - 1 -> back
+                c == 44
+                    yes ->
+                        p + 1 -> p
+                        json_skip_ws bs p -> p
+                bs -> collections.at p | 0 -> kc
+                kc != 34
+                    yes ->
+                        0 - 1 -> back
+                json_read_string bs p tbl -> kname
+                json_skip_value bs p -> after_k
+                json_skip_ws bs after_k -> colon_p
+                colon_p >= n
+                    yes ->
+                        0 - 1 -> back
+                bs -> collections.at colon_p | 0 -> col_b
+                col_b != 58
+                    yes ->
+                        0 - 1 -> back
+                colon_p + 1 -> vstart
+                json_skip_ws bs vstart -> vpos
+                kname -> str_eq key -> km_eq
+                km_eq
+                    yes ->
+                        vpos -> back
+                json_skip_value bs vpos -> p
+    0 - 1 -> back
+
+// Returns byte index of element 0 inside JSON array starting at arr_pos, or -1.
+@json_array_first bs:list<int> arr_pos:int
+    bs -> collections.count -> n
+    json_skip_ws bs arr_pos -> p
+    p >= n
+        yes ->
+            0 - 1 -> back
+    bs -> collections.at p | 0 -> ab
+    ab != 91
+        yes ->
+            0 - 1 -> back
+    p + 1 -> p
+    json_skip_ws bs p -> p
+    p >= n
+        yes ->
+            0 - 1 -> back
+    bs -> collections.at p | 0 -> fb
+    fb == 93
+        yes ->
+            0 - 1 -> back
+    p -> back
+
+@json_get_raw bs:list<int> pos:int tbl:list<string>
+    pos < 0
+        yes ->
+            "" -> back
+    json_skip_value bs pos -> end_p
+    end_p - pos -> len
+    len <= 0
+        yes ->
+            "" -> back
+    bytes_range_to_str bs pos len tbl -> back
+
+@json_get_int bs:list<int> pos:int tbl:list<string>
+    json_get_raw bs pos tbl -> raw
+    raw -> parse_nonneg_int -> back
+
+@json_get_str bs:list<int> pos:int tbl:list<string>
+    pos < 0
+        yes ->
+            "" -> back
+    json_read_string bs pos tbl -> back
+
+// ----- stdio Content-Length framing -----
+
+@lsp_read_message
+    0 - 1 -> set content_len
+    true -> set in_headers
+    true -> set ok_read
+    loop 64
+        in_headers
+            yes ->
+                io.ask -> line_res
+                line_res -> result.is_ok -> lok
+                lok == false
+                    yes ->
+                        false -> ok_read
+                        false -> in_headers
+                    no ->
+                        line_res -> result.unwrap -> raw_ln
+                        raw_ln -> text.trim -> trimmed
+                        trimmed -> text.is_empty -> is_blank
+                        is_blank
+                            yes ->
+                                false -> in_headers
+                            no ->
+                                trimmed -> text.split ":" -> hparts
+                                hparts -> collections.count -> hcnt
+                                hcnt >= 2
+                                    yes ->
+                                        hparts -> collections.at 0 | "" -> hname
+                                        hname -> text.trim -> hnt
+                                        hnt -> str_eq_ci "Content-Length" -> is_cl
+                                        is_cl
+                                            yes ->
+                                                hparts -> collections.at 1 | "" -> hval
+                                                hval -> parse_nonneg_int -> content_len
+    ok_read == false
+        yes ->
+            "" -> back
+    content_len < 0
+        yes ->
+            "" -> back
+    content_len -> io.read_exact -> body_res
+    body_res -> result.is_ok -> bok
+    bok == false
+        yes ->
+            "" -> back
+    body_res -> result.unwrap -> back
+
+@lsp_send_json payload:string
+    payload -> text.byte_length -> plen
+    plen -> convert.to_str -> plen_s
+    "Content-Length: " -> text.append plen_s -> text.append "\r\n\r\n" -> text.append payload -> frame
+    frame -> io.write
+    io.flush -> _fl
+    0 -> back
+
+@lsp_send_result id_raw:string result_json:string
+    "{\"jsonrpc\":\"2.0\",\"id\":" -> text.append id_raw -> text.append ",\"result\":" -> text.append result_json -> text.append "}" -> msg
+    msg -> lsp_send_json -> back
+
+@lsp_send_notify method:string params_json:string
+    "{\"jsonrpc\":\"2.0\",\"method\":\"" -> text.append method -> text.append "\",\"params\":" -> text.append params_json -> text.append "}" -> msg
+    msg -> lsp_send_json -> back
+
+// ----- Canonical 4-space formatter (mirrors flow_fmt.flow) -----
+
+@measure_indent line:string
+    line -> text.bytes -> bs
+    bs -> collections.count -> blen
+    0 -> set cols
+    0 -> set i
+    true -> set in_ws
+    loop blen
+        in_ws
+            yes ->
+                bs -> collections.at i | 0 -> b
+                b == 32
+                    yes ->
+                        cols + 1 -> cols
+                    no ->
+                        b == 9
+                            yes ->
+                                cols + 4 -> cols
+                            no ->
+                                false -> in_ws
+        i + 1 -> i
+    cols -> back
+
+@abs_diff a:int b:int
+    a >= b
+        yes ->
+            a - b -> back
+    b - a -> back
+
+@sort_ints_asc vals:list<int>
+    vals -> collections.count -> n
+    empty_ints -> set out
+    0 -> set i
+    loop n
+        vals -> collections.at i | 0 -> v
+        out -> collections.add v -> out
+        i + 1 -> i
+    n < 2
+        yes ->
+            out -> back
+    0 -> set p
+    loop n
+        empty_ints -> set next_out
+        out -> collections.at p | 0 -> key
+        false -> set inserted
+        0 -> set j
+        loop p
+            out -> collections.at j | 0 -> cur
+            inserted == false
+                yes ->
+                    key < cur
+                        yes ->
+                            next_out -> collections.add key -> next_out
+                            true -> inserted
+            next_out -> collections.add cur -> next_out
+            j + 1 -> j
+        inserted == false
+            yes ->
+                next_out -> collections.add key -> next_out
+        p + 1 -> set tail_i
+        n - tail_i -> tail_n
+        loop tail_n
+            out -> collections.at tail_i | 0 -> tv
+            next_out -> collections.add tv -> next_out
+            tail_i + 1 -> tail_i
+        next_out -> out
+        p + 1 -> p
+    out -> back
+
+@canonical_indent_for indent:int levels:list<int>
+    levels -> collections.count -> n
+    n == 0
+        yes ->
+            0 -> back
+    0 -> set i
+    loop n
+        levels -> collections.at i | 0 -> lv
+        lv == indent
+            yes ->
+                i * 4 -> back
+        i + 1 -> i
+    levels -> collections.at 0 | 0 -> first_lv
+    indent -> abs_diff first_lv -> set best_diff
+    0 -> set best_idx
+    1 -> set j
+    n - 1 -> rem
+    loop rem
+        levels -> collections.at j | 0 -> lv
+        indent -> abs_diff lv -> d
+        d < best_diff
+            yes ->
+                d -> best_diff
+                j -> best_idx
+        j + 1 -> j
+    best_idx * 4 -> back
+
+@repeat_spaces count:int
+    "" -> set out
+    loop count
+        out -> text.append " " -> out
+    out -> back
+
+@join_lines lines:list<string>
+    lines -> collections.count -> n
+    n == 0
+        yes ->
+            "" -> back
+    lines -> collections.at 0 | "" -> out
+    1 -> set i
+    n - 1 -> rem
+    loop rem
+        lines -> collections.at i | "" -> ln
+        out -> text.append "\n" -> text.append ln -> out
+        i + 1 -> i
+    out -> back
+
+@format_flow_source source:string
+    source -> text.split "\n" -> raw_lines
+    raw_lines -> collections.count -> line_cnt
+    empty_ints -> set raw_levels
+    0 -> set i
+    loop line_cnt
+        raw_lines -> collections.at i | "" -> rline
+        rline -> strip_cr -> line
+        line -> text.trim -> content
+        content -> text.is_empty -> is_emp
+        is_emp == false
+            yes ->
+                content -> text.starts_with "//" -> is_cmt
+                is_cmt == false
+                    yes ->
+                        line -> measure_indent -> ind
+                        raw_levels -> collections.contains ind -> seen
+                        seen == false
+                            yes ->
+                                raw_levels -> collections.add ind -> raw_levels
+        i + 1 -> i
+    raw_levels -> sort_ints_asc -> levels
+    empty_strs -> set fmt_lines
+    0 -> set k
+    loop line_cnt
+        raw_lines -> collections.at k | "" -> rline
+        rline -> strip_cr -> line
+        line -> text.trim -> content
+        content -> text.is_empty -> is_emp
+        is_emp
+            yes ->
+                fmt_lines -> collections.add "" -> fmt_lines
+            no ->
+                line -> measure_indent -> ind
+                ind -> canonical_indent_for levels -> canon
+                canon -> repeat_spaces -> pad
+                pad -> text.append content -> formatted_ln
+                fmt_lines -> collections.add formatted_ln -> fmt_lines
+        k + 1 -> k
+    fmt_lines -> join_lines -> joined
+    joined -> text.is_empty -> empty_out
+    empty_out
+        yes ->
+            "" -> back
+    joined -> set out
+    out -> text.byte_length -> max_trim
+    true -> set trimming
+    loop max_trim
+        trimming
+            yes ->
+                out -> text.ends_with "\n" -> ends_nl
+                ends_nl
+                    yes ->
+                        out -> text.remove_last -> out
+                    no ->
+                        false -> trimming
+    out -> text.append "\n" -> out
+    out -> back
+
+// ----- FlowCode symbol / cursor helpers -----
+
+@is_ident_byte b:int
+    b >= 97 -> lo1
+    b <= 122 -> lo2
+    lo1 and lo2 -> is_lo
+    b >= 65 -> hi1
+    b <= 90 -> hi2
+    hi1 and hi2 -> is_hi
+    b >= 48 -> dg1
+    b <= 57 -> dg2
+    dg1 and dg2 -> is_dg
+    b == 95 -> is_us
+    is_lo or is_hi -> a1
+    is_dg or is_us -> a2
+    a1 or a2 -> back
+
+@extract_symbol_name trimmed:string tbl:list<string>
+    trimmed -> text.bytes -> bs
+    bs -> collections.count -> n
+    n < 2
+        yes ->
+            "" -> back
+    1 -> set p
+    "" -> set name
+    true -> set go
+    loop n
+        go
+            yes ->
+                p < n
+                    yes ->
+                        bs -> collections.at p | 0 -> b
+                        b -> is_ident_byte -> okb
+                        okb
+                            yes ->
+                                tbl -> collections.at b | "" -> ch
+                                name -> text.append ch -> name
+                                p + 1 -> p
+                            no ->
+                                false -> go
+                    no ->
+                        false -> go
+    name -> back
+
+@word_at_position src:string line_idx:int col_idx:int tbl:list<string>
+    src -> text.split "\n" -> lines
+    lines -> collections.at line_idx | "" -> raw_ln
+    raw_ln -> strip_cr -> line
+    line -> text.bytes -> bs
+    bs -> collections.count -> n
+    n == 0
+        yes ->
+            "" -> back
+    col_idx -> set p
+    p >= n
+        yes ->
+            n - 1 -> p
+    p < 0
+        yes ->
+            0 -> p
+    // Back up one if standing right after identifier
+    bs -> collections.at p | 0 -> pb
+    pb -> is_ident_byte -> pb_ok
+    pb_ok == false
+        yes ->
+            p > 0
+                yes ->
+                    p - 1 -> prev_p
+                    bs -> collections.at prev_p | 0 -> prb
+                    prb -> is_ident_byte -> prb_ok
+                    prb_ok
+                        yes ->
+                            prev_p -> p
+                        no ->
+                            "" -> back
+                no ->
+                    "" -> back
+    p -> set start
+    true -> set gl
+    loop n
+        gl
+            yes ->
+                start > 0
+                    yes ->
+                        start - 1 -> ns
+                        bs -> collections.at ns | 0 -> nb
+                        nb -> is_ident_byte -> nb_ok
+                        nb_ok
+                            yes ->
+                                ns -> start
+                            no ->
+                                false -> gl
+                    no ->
+                        false -> gl
+    p -> set end_p
+    true -> set gr
+    loop n
+        gr
+            yes ->
+                end_p < n
+                    yes ->
+                        bs -> collections.at end_p | 0 -> eb
+                        eb -> is_ident_byte -> eb_ok
+                        eb_ok
+                            yes ->
+                                end_p + 1 -> end_p
+                            no ->
+                                false -> gr
+                    no ->
+                        false -> gr
+    end_p - start -> wlen
+    bytes_range_to_str bs start wlen tbl -> back
+
+@build_document_symbols src:string tbl:list<string>
+    src -> text.split "\n" -> lines
+    lines -> collections.count -> n
+    "[" -> set out
+    false -> set first_done
+    0 -> set i
+    loop n
+        lines -> collections.at i | "" -> raw_ln
+        raw_ln -> strip_cr -> line
+        line -> text.trim -> tr
+        0 -> set kind
+        "" -> set sym_name
+        tr -> text.starts_with "@" -> is_fn
+        is_fn
+            yes ->
+                tr -> extract_symbol_name tbl -> sym_name
+                12 -> kind
+            no ->
+                tr -> text.starts_with "#" -> is_st
+                is_st
+                    yes ->
+                        tr -> extract_symbol_name tbl -> sym_name
+                        23 -> kind
+                    no ->
+                        tr -> text.starts_with "$" -> is_en
+                        is_en
+                            yes ->
+                                tr -> extract_symbol_name tbl -> sym_name
+                                10 -> kind
+        kind > 0
+            yes ->
+                sym_name -> text.is_empty -> empty_nm
+                empty_nm == false
+                    yes ->
+                        first_done
+                            yes ->
+                                out -> text.append "," -> out
+                        true -> first_done
+                        i -> convert.to_str -> ln_s
+                        line -> text.byte_length -> ln_len
+                        ln_len -> convert.to_str -> end_s
+                        kind -> convert.to_str -> k_s
+                        sym_name -> json_escape -> esn
+                        "{\"name\":\"" -> text.append esn -> text.append "\",\"kind\":" -> text.append k_s -> text.append ",\"range\":{\"start\":{\"line\":" -> text.append ln_s -> text.append ",\"character\":0},\"end\":{\"line\":" -> text.append ln_s -> text.append ",\"character\":" -> text.append end_s -> text.append "}},\"selectionRange\":{\"start\":{\"line\":" -> text.append ln_s -> text.append ",\"character\":0},\"end\":{\"line\":" -> text.append ln_s -> text.append ",\"character\":" -> text.append end_s -> text.append "}}}" -> item
+                        out -> text.append item -> out
+        i + 1 -> i
+    out -> text.append "]" -> out
+    out -> back
+
+@find_definition_json uri:string src:string word:string tbl:list<string>
+    word -> text.is_empty -> emp
+    emp
+        yes ->
+            "null" -> back
+    src -> text.split "\n" -> lines
+    lines -> collections.count -> n
+    "null" -> set result_json
+    false -> set found
+    0 -> set i
+    loop n
+        found == false
+            yes ->
+                lines -> collections.at i | "" -> raw_ln
+                raw_ln -> strip_cr -> line
+                line -> text.trim -> tr
+                false -> set is_decl
+                tr -> text.starts_with "@" -> is_fn
+                is_fn
+                    yes ->
+                        true -> is_decl
+                    no ->
+                        tr -> text.starts_with "#" -> is_st
+                        is_st
+                            yes ->
+                                true -> is_decl
+                            no ->
+                                tr -> text.starts_with "$" -> is_en
+                                is_en
+                                    yes ->
+                                        true -> is_decl
+                is_decl
+                    yes ->
+                        tr -> extract_symbol_name tbl -> nm
+                        nm -> str_eq word -> nm_match
+                        nm_match
+                            yes ->
+                                i -> convert.to_str -> ln_s
+                                line -> text.byte_length -> ln_len
+                                ln_len -> convert.to_str -> end_s
+                                uri -> json_escape -> euri
+                                "{\"uri\":\"" -> text.append euri -> text.append "\",\"range\":{\"start\":{\"line\":" -> text.append ln_s -> text.append ",\"character\":0},\"end\":{\"line\":" -> text.append ln_s -> text.append ",\"character\":" -> text.append end_s -> text.append "}}}" -> result_json
+                                true -> found
+        i + 1 -> i
+    result_json -> back
+
+@find_hover_json src:string word:string tbl:list<string>
+    word -> text.is_empty -> emp
+    emp
+        yes ->
+            "null" -> back
+    src -> text.split "\n" -> lines
+    lines -> collections.count -> n
+    "" -> set result_json
+    false -> set found
+    0 -> set i
+    loop n
+        found == false
+            yes ->
+                lines -> collections.at i | "" -> raw_ln
+                raw_ln -> strip_cr -> line
+                line -> text.trim -> tr
+                false -> set is_decl
+                tr -> text.starts_with "@" -> is_fn
+                is_fn
+                    yes ->
+                        true -> is_decl
+                    no ->
+                        tr -> text.starts_with "#" -> is_st
+                        is_st
+                            yes ->
+                                true -> is_decl
+                            no ->
+                                tr -> text.starts_with "$" -> is_en
+                                is_en
+                                    yes ->
+                                        true -> is_decl
+                is_decl
+                    yes ->
+                        tr -> extract_symbol_name tbl -> nm
+                        nm -> str_eq word -> nm_match
+                        nm_match
+                            yes ->
+                                tr -> json_escape -> etr
+                                "{\"contents\":{\"kind\":\"markdown\",\"value\":\"```flow\\n" -> text.append etr -> text.append "\\n```\"}}" -> result_json
+                                true -> found
+        i + 1 -> i
+    found
+        yes ->
+            result_json -> back
+    word == "io"
+        yes ->
+            "{\"contents\":{\"kind\":\"markdown\",\"value\":\"FlowCode module `io`: `show`, `show_error`, `write`, `flush`, `ask`\"}}" -> back
+    word == "fs"
+        yes ->
+            "{\"contents\":{\"kind\":\"markdown\",\"value\":\"FlowCode module `fs`: `read`, `read_bytes`, `write`, `write_bytes`, `exists`, `remove`, `mkdir`, `list_dir`\"}}" -> back
+    word == "text"
+        yes ->
+            "{\"contents\":{\"kind\":\"markdown\",\"value\":\"FlowCode module `text`: `append`, `split`, `trim`, `replace`, `byte_length`, `bytes`, `starts_with`, `ends_with`\"}}" -> back
+    word == "collections"
+        yes ->
+            "{\"contents\":{\"kind\":\"markdown\",\"value\":\"FlowCode module `collections`: `add`, `at`, `count`, `contains`, `clear`, `remove_last`, `last`\"}}" -> back
+    word == "sys"
+        yes ->
+            "{\"contents\":{\"kind\":\"markdown\",\"value\":\"FlowCode module `sys`: `args`, `run`, `exit`, `now`, `target_os`\"}}" -> back
+    "null" -> back
+
+@build_completions_json src:string tbl:list<string>
+    "[" -> set out
+    false -> set first_done
+    // Core modules
+    ["io", "fs", "text", "collections", "convert", "math", "option", "result", "sys", "debug"] -> mods
+    mods -> collections.count -> mcnt
+    0 -> set mi
+    loop mcnt
+        mods -> collections.at mi | "" -> mn
+        first_done
+            yes ->
+                out -> text.append "," -> out
+        true -> first_done
+        "{\"label\":\"" -> text.append mn -> text.append "\",\"kind\":9}" -> mitem
+        out -> text.append mitem -> out
+        mi + 1 -> mi
+    // Local symbols
+    src -> text.split "\n" -> lines
+    lines -> collections.count -> lcnt
+    0 -> set li
+    loop lcnt
+        lines -> collections.at li | "" -> raw_ln
+        raw_ln -> strip_cr -> line
+        line -> text.trim -> tr
+        0 -> set ckind
+        "" -> set nm
+        tr -> text.starts_with "@" -> is_fn
+        is_fn
+            yes ->
+                tr -> extract_symbol_name tbl -> nm
+                3 -> ckind
+            no ->
+                tr -> text.starts_with "#" -> is_st
+                is_st
+                    yes ->
+                        tr -> extract_symbol_name tbl -> nm
+                        22 -> ckind
+                    no ->
+                        tr -> text.starts_with "$" -> is_en
+                        is_en
+                            yes ->
+                                tr -> extract_symbol_name tbl -> nm
+                                13 -> ckind
+        ckind > 0
+            yes ->
+                nm -> text.is_empty -> enm
+                enm == false
+                    yes ->
+                        out -> text.append "," -> out
+                        nm -> json_escape -> enm_j
+                        ckind -> convert.to_str -> ck_s
+                        "{\"label\":\"" -> text.append enm_j -> text.append "\",\"kind\":" -> text.append ck_s -> text.append "}" -> sitem
+                        out -> text.append sitem -> out
+        li + 1 -> li
+    out -> text.append "]" -> out
+    out -> back
+
+// ----- Diagnostics via `<flowc> check <tmp>` -----
+
+@publish_diagnostics flowc_path:string uri:string src:string
+    uri -> json_escape -> euri
+    flowc_path -> text.is_empty -> no_fc
+    no_fc
+        yes ->
+            "{\"uri\":\"" -> text.append euri -> text.append "\",\"diagnostics\":[]}" -> empty_p
+            lsp_send_notify "textDocument/publishDiagnostics" empty_p -> _n0
+            0 -> back
+    "/tmp/.flow_lsp_check.flow" -> tmp_path
+    src -> fs.write tmp_path -> wres
+    wres -> result.is_ok -> wok
+    wok == false
+        yes ->
+            "{\"uri\":\"" -> text.append euri -> text.append "\",\"diagnostics\":[]}" -> err_p
+            lsp_send_notify "textDocument/publishDiagnostics" err_p -> _n1
+            0 -> back
+    [flowc_path, "check", tmp_path] -> sys.run -> result.unwrap -> res_obj
+    tmp_path -> fs.remove -> _rm
+    res_obj.status -> ec
+    ec == 0
+        yes ->
+            "{\"uri\":\"" -> text.append euri -> text.append "\",\"diagnostics\":[]}" -> ok_p
+            lsp_send_notify "textDocument/publishDiagnostics" ok_p -> _n3
+            0 -> back
+    res_obj.stderr -> err_msg
+    err_msg -> text.trim -> em_t
+    em_t -> text.is_empty -> em_empty
+    em_empty
+        yes ->
+            res_obj.stdout -> text.trim -> em_t
+    // Best-effort 1-based "line N" extraction
+    0 -> set err_line
+    em_t -> text.split "line " -> lparts
+    lparts -> collections.count -> lpc
+    lpc >= 2
+        yes ->
+            lparts -> collections.at 1 | "" -> after_l
+            after_l -> parse_nonneg_int -> parsed_ln
+            parsed_ln > 0
+                yes ->
+                    parsed_ln - 1 -> err_line
+    err_line -> convert.to_str -> ln_s
+    em_t -> json_escape -> em_j
+    "{\"uri\":\"" -> text.append euri -> text.append "\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":" -> text.append ln_s -> text.append ",\"character\":0},\"end\":{\"line\":" -> text.append ln_s -> text.append ",\"character\":1}},\"severity\":1,\"source\":\"flowc\",\"message\":\"" -> text.append em_j -> text.append "\"}]}" -> dp
+    lsp_send_notify "textDocument/publishDiagnostics" dp -> _n4
+    0 -> back
+
+// ----- Document store helpers -----
+
+@find_doc_idx uris:list<string> target:string
+    uris -> collections.count -> n
+    0 -> set i
+    loop n
+        uris -> collections.at i | "" -> u
+        u -> str_eq target -> u_match
+        u_match
+            yes ->
+                i -> back
+        i + 1 -> i
+    0 - 1 -> back
+
+@main
+    ascii_table -> tbl
+    "" -> set flowc_path
+    sys.args -> args
+    args -> collections.count -> argc
+    0 -> set ai
+    loop argc
+        args -> collections.at ai | "" -> arg
+        arg == "--flowc"
+            yes ->
+                ai + 1 -> ni
+                ni < argc
+                    yes ->
+                        args -> collections.at ni | "" -> flowc_path
+                        ni -> ai
+        ai + 1 -> ai
+
+    empty_strs -> set doc_uris
+    empty_strs -> set doc_texts
+    false -> set saw_shutdown
+    true -> set running
+    0 -> set exit_code
+
+    loop 100000
+        running
+            yes ->
+                lsp_read_message -> msg
+                msg -> text.is_empty -> eof_m
+                eof_m
+                    yes ->
+                        false -> running
+                    no ->
+                        msg -> text.bytes -> mbs
+                        json_find_key mbs 0 "method" tbl -> meth_p
+                        json_get_str mbs meth_p tbl -> method
+                        json_find_key mbs 0 "id" tbl -> id_p
+                        json_get_raw mbs id_p tbl -> id_raw
+                        json_find_key mbs 0 "params" tbl -> params_p
+
+                        method == "initialize"
+                            yes ->
+                                "{\"capabilities\":{\"textDocumentSync\":1,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\"@\",\"#\"]}},\"serverInfo\":{\"name\":\"flow_lsp\",\"version\":\"0.1.0\"}}" -> caps
+                                lsp_send_result id_raw caps -> _r0
+
+                        method == "shutdown"
+                            yes ->
+                                true -> saw_shutdown
+                                lsp_send_result id_raw "null" -> _r1
+
+                        method == "exit"
+                            yes ->
+                                saw_shutdown
+                                    yes ->
+                                        0 -> exit_code
+                                    no ->
+                                        1 -> exit_code
+                                false -> running
+
+                        method == "textDocument/didOpen"
+                            yes ->
+                                params_p >= 0
+                                    yes ->
+                                        json_find_key mbs params_p "textDocument" tbl -> td_p
+                                        td_p >= 0
+                                            yes ->
+                                                json_find_key mbs td_p "uri" tbl -> u_p
+                                                json_find_key mbs td_p "text" tbl -> t_p
+                                                json_get_str mbs u_p tbl -> uri
+                                                json_get_str mbs t_p tbl -> txt
+                                                find_doc_idx doc_uris uri -> idx
+                                                idx < 0
+                                                    yes ->
+                                                        doc_uris -> collections.add uri -> doc_uris
+                                                        doc_texts -> collections.add txt -> doc_texts
+                                                    no ->
+                                                        empty_strs -> set ntexts
+                                                        0 -> set di
+                                                        doc_texts -> collections.count -> dc
+                                                        loop dc
+                                                            di == idx
+                                                                yes ->
+                                                                    ntexts -> collections.add txt -> ntexts
+                                                                no ->
+                                                                    doc_texts -> collections.at di | "" -> oldt
+                                                                    ntexts -> collections.add oldt -> ntexts
+                                                            di + 1 -> di
+                                                        ntexts -> doc_texts
+                                                publish_diagnostics flowc_path uri txt -> _pd1
+
+                        method == "textDocument/didChange"
+                            yes ->
+                                params_p >= 0
+                                    yes ->
+                                        json_find_key mbs params_p "textDocument" tbl -> td_p
+                                        json_find_key mbs params_p "contentChanges" tbl -> cc_p
+                                        td_p >= 0
+                                            yes ->
+                                                cc_p >= 0
+                                                    yes ->
+                                                        json_find_key mbs td_p "uri" tbl -> u_p
+                                                        json_get_str mbs u_p tbl -> uri
+                                                        json_array_first mbs cc_p -> c0_p
+                                                        c0_p >= 0
+                                                            yes ->
+                                                                json_find_key mbs c0_p "text" tbl -> t_p
+                                                                json_get_str mbs t_p tbl -> txt
+                                                                find_doc_idx doc_uris uri -> idx
+                                                                idx < 0
+                                                                    yes ->
+                                                                        doc_uris -> collections.add uri -> doc_uris
+                                                                        doc_texts -> collections.add txt -> doc_texts
+                                                                    no ->
+                                                                        empty_strs -> set ntexts
+                                                                        0 -> set di
+                                                                        doc_texts -> collections.count -> dc
+                                                                        loop dc
+                                                                            di == idx
+                                                                                yes ->
+                                                                                    ntexts -> collections.add txt -> ntexts
+                                                                                no ->
+                                                                                    doc_texts -> collections.at di | "" -> oldt
+                                                                                    ntexts -> collections.add oldt -> ntexts
+                                                                            di + 1 -> di
+                                                                        ntexts -> doc_texts
+                                                                publish_diagnostics flowc_path uri txt -> _pd2
+
+                        method == "textDocument/didClose"
+                            yes ->
+                                params_p >= 0
+                                    yes ->
+                                        json_find_key mbs params_p "textDocument" tbl -> td_p
+                                        td_p >= 0
+                                            yes ->
+                                                json_find_key mbs td_p "uri" tbl -> u_p
+                                                json_get_str mbs u_p tbl -> uri
+                                                find_doc_idx doc_uris uri -> idx
+                                                idx >= 0
+                                                    yes ->
+                                                        empty_strs -> set nuris
+                                                        empty_strs -> set ntexts
+                                                        0 -> set di
+                                                        doc_uris -> collections.count -> dc
+                                                        loop dc
+                                                            di != idx
+                                                                yes ->
+                                                                    doc_uris -> collections.at di | "" -> ou
+                                                                    doc_texts -> collections.at di | "" -> ot
+                                                                    nuris -> collections.add ou -> nuris
+                                                                    ntexts -> collections.add ot -> ntexts
+                                                            di + 1 -> di
+                                                        nuris -> doc_uris
+                                                        ntexts -> doc_texts
+                                                uri -> json_escape -> ceuri
+                                                "{\"uri\":\"" -> text.append ceuri -> text.append "\",\"diagnostics\":[]}" -> cp
+                                                lsp_send_notify "textDocument/publishDiagnostics" cp -> _pd3
+
+                        method == "textDocument/documentSymbol"
+                            yes ->
+                                "" -> set dtxt
+                                params_p >= 0
+                                    yes ->
+                                        json_find_key mbs params_p "textDocument" tbl -> td_p
+                                        td_p >= 0
+                                            yes ->
+                                                json_find_key mbs td_p "uri" tbl -> u_p
+                                                json_get_str mbs u_p tbl -> uri
+                                                find_doc_idx doc_uris uri -> idx
+                                                idx >= 0
+                                                    yes ->
+                                                        doc_texts -> collections.at idx | "" -> dtxt
+                                build_document_symbols dtxt tbl -> syms_json
+                                lsp_send_result id_raw syms_json -> _rs
+
+                        method == "textDocument/formatting"
+                            yes ->
+                                "" -> set dtxt
+                                params_p >= 0
+                                    yes ->
+                                        json_find_key mbs params_p "textDocument" tbl -> td_p
+                                        td_p >= 0
+                                            yes ->
+                                                json_find_key mbs td_p "uri" tbl -> u_p
+                                                json_get_str mbs u_p tbl -> uri
+                                                find_doc_idx doc_uris uri -> idx
+                                                idx >= 0
+                                                    yes ->
+                                                        doc_texts -> collections.at idx | "" -> dtxt
+                                dtxt -> format_flow_source -> fmt_txt
+                                fmt_txt -> str_eq dtxt -> fmt_same
+                                fmt_same
+                                    yes ->
+                                        lsp_send_result id_raw "[]" -> _rf0
+                                    no ->
+                                        dtxt -> text.split "\n" -> dlines
+                                        dlines -> collections.count -> lcnt
+                                        lcnt -> convert.to_str -> end_ln_s
+                                        fmt_txt -> json_escape -> efmt
+                                        "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":" -> text.append end_ln_s -> text.append ",\"character\":0}},\"newText\":\"" -> text.append efmt -> text.append "\"}]" -> edits
+                                        lsp_send_result id_raw edits -> _rf1
+
+                        method == "textDocument/hover"
+                            yes ->
+                                "" -> set dtxt
+                                0 -> set hline
+                                0 -> set hcol
+                                params_p >= 0
+                                    yes ->
+                                        json_find_key mbs params_p "textDocument" tbl -> td_p
+                                        json_find_key mbs params_p "position" tbl -> pos_p
+                                        td_p >= 0
+                                            yes ->
+                                                json_find_key mbs td_p "uri" tbl -> u_p
+                                                json_get_str mbs u_p tbl -> uri
+                                                find_doc_idx doc_uris uri -> idx
+                                                idx >= 0
+                                                    yes ->
+                                                        doc_texts -> collections.at idx | "" -> dtxt
+                                        pos_p >= 0
+                                            yes ->
+                                                json_find_key mbs pos_p "line" tbl -> lp
+                                                json_find_key mbs pos_p "character" tbl -> cp
+                                                json_get_int mbs lp tbl -> hline
+                                                json_get_int mbs cp tbl -> hcol
+                                word_at_position dtxt hline hcol tbl -> hw
+                                find_hover_json dtxt hw tbl -> hjson
+                                lsp_send_result id_raw hjson -> _rh
+
+                        method == "textDocument/definition"
+                            yes ->
+                                "" -> set uri
+                                "" -> set dtxt
+                                0 -> set dline
+                                0 -> set dcol
+                                params_p >= 0
+                                    yes ->
+                                        json_find_key mbs params_p "textDocument" tbl -> td_p
+                                        json_find_key mbs params_p "position" tbl -> pos_p
+                                        td_p >= 0
+                                            yes ->
+                                                json_find_key mbs td_p "uri" tbl -> u_p
+                                                json_get_str mbs u_p tbl -> uri
+                                                find_doc_idx doc_uris uri -> idx
+                                                idx >= 0
+                                                    yes ->
+                                                        doc_texts -> collections.at idx | "" -> dtxt
+                                        pos_p >= 0
+                                            yes ->
+                                                json_find_key mbs pos_p "line" tbl -> lp
+                                                json_find_key mbs pos_p "character" tbl -> cp
+                                                json_get_int mbs lp tbl -> dline
+                                                json_get_int mbs cp tbl -> dcol
+                                word_at_position dtxt dline dcol tbl -> dw
+                                find_definition_json uri dtxt dw tbl -> djson
+                                lsp_send_result id_raw djson -> _rd
+
+                        method == "textDocument/completion"
+                            yes ->
+                                "" -> set dtxt
+                                params_p >= 0
+                                    yes ->
+                                        json_find_key mbs params_p "textDocument" tbl -> td_p
+                                        td_p >= 0
+                                            yes ->
+                                                json_find_key mbs td_p "uri" tbl -> u_p
+                                                json_get_str mbs u_p tbl -> uri
+                                                find_doc_idx doc_uris uri -> idx
+                                                idx >= 0
+                                                    yes ->
+                                                        doc_texts -> collections.at idx | "" -> dtxt
+                                build_completions_json dtxt tbl -> comp_json
+                                lsp_send_result id_raw comp_json -> _rc
+
+    exit_code != 0
+        yes ->
+            "flow_lsp exited before shutdown" -> debug.fail

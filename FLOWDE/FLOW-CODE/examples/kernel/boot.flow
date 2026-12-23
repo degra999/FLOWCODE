@@ -1,0 +1,9 @@
+// FloworkOS bare-metal kernel bootstrap milestone (Fase 7D — --freestanding / @no_std).
+// Zero OS syscalls, zero heap, zero Rust, zero C.
+// Compile with: flow_freestanding examples/kernel/boot.flow kernel.elf
+@no_std
+@kernel
+    cpu.cli
+    port.out_u8 0x3F8 "FloworkOS\n"
+    mmio.write_vga 0xB8000 "FloworkOS"
+    cpu.hlt

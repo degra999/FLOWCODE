@@ -1,0 +1,34 @@
+use io
+use math
+use convert
+
+@const_time
+@ct_mix_xor a:int b:int
+    a -> math.bit_xor b -> d
+    0 -> set acc
+    0 -> set i
+    loop 8
+        d -> math.bit_and 255 -> byte_v
+        acc -> math.bit_xor byte_v -> acc
+        d -> math.shr_u 1 -> d
+        i + 1 -> i
+    acc -> back
+
+@const_time
+@ct_tag_eq a:int b:int
+    a -> math.bit_xor b -> diff
+    diff == 0
+        yes ->
+            1 -> back
+        no ->
+            0 -> back
+
+@main
+    ct_mix_xor 1234567 1234567 -> eq0
+    ct_mix_xor 1234567 1234568 -> ne1
+    ct_tag_eq 42 42 -> ok1
+    ct_tag_eq 42 99 -> bad0
+    eq0 -> convert.to_str -> io.show
+    ne1 -> convert.to_str -> io.show
+    ok1 -> convert.to_str -> io.show
+    bad0 -> convert.to_str -> io.show

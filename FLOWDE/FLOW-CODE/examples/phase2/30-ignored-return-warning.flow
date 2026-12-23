@@ -1,0 +1,4 @@
+@compute value:int
+    value * 2 -> back
+@main
+    21 -> compute

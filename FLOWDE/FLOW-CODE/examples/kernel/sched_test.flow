@@ -1,0 +1,16 @@
+// FloworkOS Microkernel Layers 1–4 Integration Boot (Phase 7D.5).
+// Verifies live in QEMU:
+//   Layer 1: 64-bit IDT + exception handlers + `int 3` -> iretq (IDT_OK)
+//   Layer 2: 128 x 4 KiB bitmap physical page allocator (PMM_OK)
+//   Layer 3: 4-level paging map/unmap/remap + invlpg + CR3 reload (PAGING_OK)
+//   Layer 4: 2-task callee-saved round-robin context switch (SCHED_OK)
+@no_std
+@kernel
+    cpu.cli
+    port.out_u8 0x3F8 "FloworkOS\n"
+    idt.selftest
+    pmm.selftest
+    paging.selftest
+    sched.selftest
+    port.out_u8 0x3F8 "KERNEL_L4_OK\n"
+    cpu.hlt

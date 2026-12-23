@@ -1,0 +1,6 @@
+use helpers as h
+use io as console
+use math as arithmetic
+
+@main
+    21 -> h.double -> arithmetic.pow 2 | 0 -> console.show

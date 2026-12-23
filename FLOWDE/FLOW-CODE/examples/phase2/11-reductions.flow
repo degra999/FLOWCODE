@@ -1,0 +1,8 @@
+use collections
+use io
+
+@main
+    [1, 2, 3, 4] -> collections.sum | 0 -> total
+    [2, 3, 4] -> collections.product | 0 -> product
+    total -> io.show
+    product -> io.show

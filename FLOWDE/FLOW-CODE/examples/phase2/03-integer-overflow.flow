@@ -1,0 +1,13 @@
+use io
+use math
+@main
+    9223372036854775807 -> maximum
+    0 - 9223372036854775807 - 1 -> minimum
+    0 - 1 -> negative_one
+    maximum -> math.checked_add 1 | negative_one -> io.show
+    maximum -> math.saturating_add 1 -> io.show
+    maximum -> math.wrapping_add 1 -> io.show
+    minimum -> math.checked_div negative_one | negative_one -> io.show
+    minimum -> math.saturating_div negative_one | negative_one -> io.show
+    minimum -> math.wrapping_div negative_one | negative_one -> io.show
+    1 -> math.saturating_div 0 | negative_one -> io.show

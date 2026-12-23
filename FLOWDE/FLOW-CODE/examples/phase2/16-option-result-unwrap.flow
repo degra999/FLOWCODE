@@ -1,0 +1,9 @@
+use collections
+use io
+use math
+use option
+use result
+
+@main
+    [7, 11, 19] -> collections.find 11 -> option.unwrap -> io.show
+    5 -> math.clamp 0 10 -> result.unwrap -> io.show

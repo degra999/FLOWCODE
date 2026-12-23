@@ -1,0 +1,105 @@
+// Wave 30: Batch B5 (#106 enumerate, #107 zip, #111 peek, #112 collect),
+// #164 sys.sleep_ms, and Phase 7D.1 packed little-endian buffer read/write helpers.
+
+@main
+    // #164 sys.sleep_ms (0, negative, and positive duration)
+    0 -> sys.sleep_ms -> s0
+    s0 == 0 -> debug.assert
+    -5 -> sys.sleep_ms -> sn
+    sn == 0 -> debug.assert
+    sys.monotonic_ms -> t0
+    15 -> sys.sleep_ms -> s15
+    sys.monotonic_ms -> t1
+    s15 == 0 -> debug.assert
+    t1 - t0 -> dt
+    dt >= 10 -> debug.assert
+
+    // #106 collections.enumerate
+    [10, 20, 30] -> collections.enumerate -> en
+    en -> collections.count -> en_n
+    en_n == 3 -> debug.assert
+    en -> collections.at 0 | [] -> e0
+    e0 -> collections.at 0 | -1 -> e0_i
+    e0 -> collections.at 1 | -1 -> e0_v
+    e0_i == 0 -> debug.assert
+    e0_v == 10 -> debug.assert
+    en -> collections.at 2 | [] -> e2
+    e2 -> collections.at 0 | -1 -> e2_i
+    e2 -> collections.at 1 | -1 -> e2_v
+    e2_i == 2 -> debug.assert
+    e2_v == 30 -> debug.assert
+
+    [] -> collections.enumerate -> en_empty
+    en_empty -> collections.count -> en_empty_n
+    en_empty_n == 0 -> debug.assert
+
+    // #107 collections.zip (equal and unequal lengths truncated to min)
+    [1, 2, 3] -> collections.zip [100, 200] -> zp
+    zp -> collections.count -> zp_n
+    zp_n == 2 -> debug.assert
+    zp -> collections.at 0 | [] -> z0
+    z0 -> collections.at 0 | -1 -> z0_a
+    z0 -> collections.at 1 | -1 -> z0_b
+    z0_a == 1 -> debug.assert
+    z0_b == 100 -> debug.assert
+    zp -> collections.at 1 | [] -> z1
+    z1 -> collections.at 0 | -1 -> z1_a
+    z1 -> collections.at 1 | -1 -> z1_b
+    z1_a == 2 -> debug.assert
+    z1_b == 200 -> debug.assert
+
+    [7, 8] -> collections.zip [70, 80] -> zp_eq
+    zp_eq -> collections.count -> zp_eq_n
+    zp_eq_n == 2 -> debug.assert
+
+    // #111 collections.peek (non-mutating Option lookup)
+    [40, 50, 60] -> set pk_list
+    pk_list -> collections.peek 1 | -1 -> pk_ok
+    pk_ok == 50 -> debug.assert
+    pk_list -> collections.count -> pk_cnt
+    pk_cnt == 3 -> debug.assert
+    pk_list -> collections.peek 9 | -99 -> pk_oob
+    pk_oob == -99 -> debug.assert
+    pk_list -> collections.peek -1 | -99 -> pk_neg
+    pk_neg == -99 -> debug.assert
+
+    // #112 collections.collect (fresh independent copy)
+    [5, 6, 7] -> set orig
+    orig -> collections.collect -> copied
+    copied -> collections.count -> cp_n
+    cp_n == 3 -> debug.assert
+    copied -> collections.at 0 | -1 -> cp0
+    copied -> collections.at 2 | -1 -> cp2
+    cp0 == 5 -> debug.assert
+    cp2 == 7 -> debug.assert
+    orig -> collections.add 8 -> orig2
+    orig2 -> collections.count -> o2_n
+    o2_n == 4 -> debug.assert
+    copied -> collections.count -> cp_n_after
+    cp_n_after == 3 -> debug.assert
+
+    // Phase 7D.1 packed little-endian buffer read/write helpers
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] -> set buf
+    buf -> packed.write_u16_le 0 65535 -> buf
+    buf -> packed.read_u16_le 0 -> ru16
+    ru16 == 65535 -> debug.assert
+    buf -> packed.read_i16_le 0 -> ri16
+    ri16 == -1 -> debug.assert
+
+    buf -> packed.write_u32_le 2 4294967295 -> buf
+    buf -> packed.read_u32_le 2 -> ru32
+    ru32 == 4294967295 -> debug.assert
+    buf -> packed.read_i32_le 2 -> ri32
+    ri32 == -1 -> debug.assert
+
+    buf -> packed.write_u32_le 2 305419896 -> buf
+    buf -> packed.read_u32_le 2 -> ru32b
+    ru32b == 305419896 -> debug.assert
+    buf -> packed.read_i32_le 2 -> ri32b
+    ri32b == 305419896 -> debug.assert
+
+    buf -> packed.write_u64_le 8 123456789012345 -> buf
+    buf -> packed.read_u64_le 8 -> ru64
+    ru64 == 123456789012345 -> debug.assert
+
+    "WAVE30_OK" -> io.show

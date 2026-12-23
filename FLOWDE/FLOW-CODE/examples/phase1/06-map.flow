@@ -1,0 +1,6 @@
+use collections
+use io
+
+@main
+    ["name": "Ayu", "score": "90"] -> profile
+    profile -> collections.get "name" | "unknown" -> io.show

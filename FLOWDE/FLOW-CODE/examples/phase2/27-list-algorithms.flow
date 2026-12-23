@@ -1,0 +1,11 @@
+use collections
+use debug
+use io
+
+@main
+    [1, 2, 3, 4, 5] -> values
+    values -> collections.chunks 2 -> debug.format -> io.show
+    values -> collections.windows 3 -> debug.format -> io.show
+    values -> collections.split_at 2 -> debug.format -> io.show
+    values -> collections.binary_search 4 -> debug.format -> io.show
+    values -> collections.fill 0 -> io.show

@@ -1,0 +1,9 @@
+use fs
+use io
+use result
+
+@main
+    "23-file-metadata.flow" -> fs.metadata -> result.unwrap -> info
+    info.is_file -> io.show
+    info.size_bytes -> io.show
+    info.modified_ms -> io.show

@@ -1,0 +1,13 @@
+use collections
+use io
+use math
+
+@recover label:string
+    label -> io.show
+    99 -> back
+
+@main
+    [1, 2] -> collections.find 2 | call recover "option fallback called" -> io.show
+    [1, 2] -> collections.find 9 | call recover "option fallback called" -> io.show
+    5 -> math.clamp 0 10 | call recover "result fallback called" -> io.show
+    10 -> math.clamp 5 0 | call recover "result fallback called" -> io.show

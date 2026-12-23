@@ -1,0 +1,9 @@
+use io
+
+#User
+    name:string
+    score:int
+
+@main
+    User "Mira" 42 -> profile
+    profile.name -> io.show

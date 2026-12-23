@@ -1,0 +1,5 @@
+use io
+
+@main
+    "Application started." -> io.show
+    "A diagnostic goes to stderr." -> io.show_error

@@ -1,0 +1,6 @@
+name = "task_counter"
+version = "0.1.0"
+entry = "main.flow"
+worker = "worker.flow"
+ui = "ui/app.slint"
+capabilities = ["stdin", "stdout"]

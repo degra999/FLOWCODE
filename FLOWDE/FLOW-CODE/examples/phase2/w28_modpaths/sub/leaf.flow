@@ -1,0 +1,2 @@
+@twice x:int
+    x * 2 -> back

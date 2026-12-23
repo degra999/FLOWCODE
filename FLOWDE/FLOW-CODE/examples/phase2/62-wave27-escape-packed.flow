@@ -1,0 +1,88 @@
+use io
+use convert
+use text
+use packed
+
+#Point
+    x:int
+    y:int
+
+#Tagged
+    label:string
+    val:int
+
+@packed
+#NetHeader
+    magic:u16
+    version:u8
+    flags:u8
+    length:u32
+    payload:u8[4]
+    timestamp:i64
+
+@make_point a:int b:int
+    Point a b -> p
+    p -> back
+
+@sum_point p:#Point
+    p.x -> px
+    p.y -> py
+    px + py -> back
+
+@main
+    // 1. Non-escaping int-only stack-unboxed struct in a loop
+    0 -> set acc
+    0 -> set i
+    loop 1000
+        Point i 2 -> pt
+        pt.x -> ptx
+        pt.y -> pty
+        acc + ptx -> a1
+        a1 + pty -> acc
+        i + 1 -> i
+    acc -> convert.to_str -> acc_s
+    "stack_sum=" -> text.append acc_s -> io.show
+
+    // 2. Non-escaping struct holding heap string (GC safety under churn)
+    "" -> set last_lbl
+    0 -> set tag_sum
+    0 -> set j
+    loop 500
+        j -> convert.to_str -> js
+        "t_" -> text.append js -> tlbl
+        Tagged tlbl j -> tg
+        tg.label -> last_lbl
+        tg.val -> tv
+        tag_sum + tv -> tag_sum
+        j + 1 -> j
+    tag_sum -> convert.to_str -> ts_s
+    "gc_tag=" -> text.append last_lbl -> text.append ":" -> text.append ts_s -> io.show
+
+    // 3. Escaping struct (returned from helper and passed to another fn)
+    make_point 17 25 -> ep
+    sum_point ep -> esum
+    esum -> convert.to_str -> es_s
+    "esc_sum=" -> text.append es_s -> io.show
+
+    // 4. Hosted @packed layout queries & static compile-time assertions
+    packed.assert_size NetHeader 20
+    packed.assert_offset NetHeader magic 0
+    packed.assert_offset NetHeader version 2
+    packed.assert_offset NetHeader flags 3
+    packed.assert_offset NetHeader length 4
+    packed.assert_offset NetHeader payload 8
+    packed.assert_offset NetHeader timestamp 12
+    packed.size_of NetHeader -> hsz
+    packed.offset_of NetHeader length -> loff
+    packed.offset_of NetHeader timestamp -> toff
+    packed.width_of NetHeader payload -> pw
+    packed.is_packed NetHeader -> ip_yes
+    packed.is_packed Point -> ip_no
+    hsz -> convert.to_str -> hsz_s
+    loff -> convert.to_str -> loff_s
+    toff -> convert.to_str -> toff_s
+    pw -> convert.to_str -> pw_s
+    ip_yes -> convert.to_str -> ipy_s
+    ip_no -> convert.to_str -> ipn_s
+    "packed=" -> text.append hsz_s -> text.append ":" -> text.append loff_s -> text.append ":" -> text.append toff_s -> text.append ":" -> text.append pw_s -> text.append ":" -> text.append ipy_s -> text.append ":" -> text.append ipn_s -> io.show
+    "WAVE27_OK" -> io.show

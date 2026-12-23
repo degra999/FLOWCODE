@@ -1,0 +1,6 @@
+use debug
+use io
+
+@main
+    2 + 2 == 4 -> debug.assert
+    "Assertions passed." -> io.show

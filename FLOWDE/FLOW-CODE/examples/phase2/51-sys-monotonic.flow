@@ -1,0 +1,14 @@
+use sys
+use debug
+use io
+
+@main
+    sys.monotonic_ms -> t1
+    0 -> set acc
+    loop 50000
+        acc + 1 -> acc
+    sys.monotonic_ms -> t2
+    t2 - t1 -> elapsed
+    t1 >= 0 -> debug.assert
+    elapsed >= 0 -> debug.assert
+    "monotonic_ok" -> io.show

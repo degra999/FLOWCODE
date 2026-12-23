@@ -1,0 +1,1546 @@
+// FlowCode Pure-FlowCode `--freestanding` Bare-Metal Compiler (Fase 7D)
+// Compiles `@no_std` / `@kernel` FlowCode sources directly into a Multiboot2 ELF64
+// kernel image loaded at 0x100000 (1 MiB) with:
+//   - Valid Multiboot2 header (magic 0xE85250D6, arch 0, 8-byte aligned at file offset 0x1000)
+//   - 32-bit protected mode -> 64-bit long mode trampoline (PML4/PDPT/PD 2 MiB identity map + GDT)
+//   - Zero Linux syscalls (0x0F 0x05 forbidden)
+//   - Zero heap / arena / libc / Rust dependencies
+// Supported `@kernel` primitives:
+//   - port.out_u8 <port> "<string>"
+//   - port.out_u8 <port> <byte_int>
+//   - mmio.write_vga <addr> "<string>"
+//   - cpu.cli
+//   - cpu.sti
+//   - cpu.hlt
+
+use io
+use fs
+use text
+use collections
+use convert
+use sys
+use result
+use option
+use debug
+
+@empty_ints
+    [] -> out
+    out -> back
+
+@empty_int_map
+    collections.map_new -> collections.put "" 0 -> collections.clear -> out
+    out -> back
+
+@fs_valid_global_name name:string
+    name -> text.bytes -> bs
+    bs -> collections.count -> n
+    n == 0
+        yes ->
+            false -> back
+    true -> set valid
+    0 -> set i
+    loop n
+        bs -> collections.at i | 0 -> ch
+        ch == 95 -> is_underscore
+        ch >= 65 -> is_upper
+        ch <= 90 -> is_upper_end
+        is_upper and is_upper_end -> is_letter
+        ch >= 97 -> is_lower
+        ch <= 122 -> is_lower_end
+        is_lower and is_lower_end -> is_lower_letter
+        is_letter or is_lower_letter or is_underscore -> is_ident_char
+        i == 0
+            yes ->
+                is_ident_char == false
+                    yes ->
+                        false -> valid
+            no ->
+                ch >= 48 -> is_digit_start
+                ch <= 57 -> is_digit_end
+                is_digit_start and is_digit_end -> is_digit
+                is_ident_char or is_digit -> is_valid_char
+                is_valid_char == false
+                    yes ->
+                        false -> valid
+        valid == false
+            yes ->
+                stop
+        i + 1 -> i
+    valid -> back
+
+@fs_global_width type_name:string
+    type_name == "u8"
+        yes ->
+            1 -> back
+    type_name == "u16"
+        yes ->
+            2 -> back
+    type_name == "u32"
+        yes ->
+            4 -> back
+    type_name == "u64"
+        yes ->
+            8 -> back
+    "fixed-address global type must be u8, u16, u32, or u64: " -> text.append type_name -> debug.fail
+
+@emit_global_load code0:list<int> addr:int width:int
+    code0 -> set code
+    width == 1
+        yes ->
+            code -> emit_mmio_read_u8 addr -> code
+    width == 2
+        yes ->
+            code -> emit_mmio_read_u16 addr -> code
+    width == 4
+        yes ->
+            code -> emit_mmio_read_u32 addr -> code
+    width == 8
+        yes ->
+            code -> emit_mmio_read_u64 addr -> code
+    code -> back
+
+@emit_global_store_rax code0:list<int> addr:int width:int
+    code0 -> set code
+    code -> push_u8 72 -> push_u8 191 -> push_u64 addr -> code
+    width == 1
+        yes ->
+            code -> push_u8 136 -> push_u8 7 -> code
+    width == 2
+        yes ->
+            code -> push_u8 102 -> push_u8 137 -> push_u8 7 -> code
+    width == 4
+        yes ->
+            code -> push_u8 137 -> push_u8 7 -> code
+    width == 8
+        yes ->
+            code -> push_u8 72 -> push_u8 137 -> push_u8 7 -> code
+    code -> back
+
+@emit_global_assert code0:list<int> addr:int width:int expected:int
+    code0 -> emit_global_load addr width -> code
+    code -> push_u8 72 -> push_u8 185 -> push_u64 expected -> code
+    code -> push_u8 72 -> push_u8 57 -> push_u8 200 -> code
+    // jne past the success jump; a mismatch executes ud2.
+    code -> push_u8 117 -> push_u8 2 -> push_u8 235 -> push_u8 2 -> push_u8 15 -> push_u8 11 -> code
+    code -> back
+
+@fs_type_size tname:string
+    tname -> text.trim -> tt
+    tt == "u8"
+        yes ->
+            1 -> back
+    tt == "u16"
+        yes ->
+            2 -> back
+    tt == "u32"
+        yes ->
+            4 -> back
+    tt == "u64"
+        yes ->
+            8 -> back
+    tt == "usize"
+        yes ->
+            8 -> back
+    tt -> text.contains "[" -> is_arr
+    is_arr
+        yes ->
+            tt -> text.ends_with "]" -> has_rb
+            has_rb == false
+                yes ->
+                    "invalid fixed array type: " -> text.append tt -> debug.fail
+            tt -> text.split "[" -> ap
+            ap -> collections.at 0 | "" -> elem_t
+            ap -> collections.at 1 | "" -> rest_a
+            rest_a -> text.replace "]" "" -> count_s
+            count_s -> text.trim -> parse_uint -> arr_n
+            arr_n <= 0
+                yes ->
+                    "fixed array length must be > 0: " -> text.append tt -> debug.fail
+            elem_t -> fs_type_size -> elem_sz
+            elem_sz * arr_n -> back
+    "unsupported @packed field type: " -> text.append tt -> debug.fail
+
+@push_u8 buf0:list<int> v:int
+    buf0 -> set buf
+    v % 256 -> b
+    b < 0
+        yes ->
+            b + 256 -> b
+    buf -> collections.add b -> buf
+    buf -> back
+
+@push_u16 buf0:list<int> v:int
+    buf0 -> set buf
+    buf -> push_u8 v -> buf
+    v / 256 -> v1
+    buf -> push_u8 v1 -> buf
+    buf -> back
+
+@push_u32 buf0:list<int> v:int
+    buf0 -> set buf
+    buf -> push_u16 v -> buf
+    v / 65536 -> v1
+    buf -> push_u16 v1 -> buf
+    buf -> back
+
+@push_u64 buf0:list<int> v:int
+    buf0 -> set buf
+    buf -> push_u32 v -> buf
+    v / 4294967296 -> v1
+    buf -> push_u32 v1 -> buf
+    buf -> back
+
+@push_zeros buf0:list<int> count:int
+    buf0 -> set buf
+    loop count
+        buf -> collections.add 0 -> buf
+    buf -> back
+
+@push_bytes buf0:list<int> src:list<int>
+    buf0 -> set buf
+    src -> collections.count -> n
+    0 -> set i
+    loop n
+        src -> collections.at i | 0 -> b
+        buf -> push_u8 b -> buf
+        i + 1 -> i
+    buf -> back
+
+@parse_uint s:string
+    s -> text.trim -> t
+    t -> text.is_empty -> empty
+    empty
+        yes ->
+            "invalid empty integer literal in @kernel" -> debug.fail
+    t -> text.starts_with "0x" -> is_hex1
+    t -> text.starts_with "0X" -> is_hex2
+    is_hex1 or is_hex2
+        yes ->
+            t -> text.bytes -> bs
+            bs -> collections.count -> bn
+            bn <= 2
+                yes ->
+                    "invalid hex literal: " -> text.append t -> debug.fail
+            0 -> set acc
+            2 -> set i
+            bn - 2 -> rem
+            loop rem
+                bs -> collections.at i | 0 -> ch
+                0 -> set d
+                ch >= 48 -> d_ge0
+                ch <= 57 -> d_le9
+                d_ge0 and d_le9
+                    yes ->
+                        ch - 48 -> d
+                    no ->
+                        ch >= 65 -> d_geA
+                        ch <= 70 -> d_leF
+                        d_geA and d_leF
+                            yes ->
+                                ch - 55 -> d
+                            no ->
+                                ch >= 97 -> d_gea
+                                ch <= 102 -> d_lef
+                                d_gea and d_lef
+                                    yes ->
+                                        ch - 87 -> d
+                                    no ->
+                                        "invalid hex digit in: " -> text.append t -> debug.fail
+                acc * 16 + d -> acc
+                i + 1 -> i
+            acc -> back
+        no ->
+            t -> convert.to_int -> r
+            r -> result.is_ok -> ok
+            ok == false
+                yes ->
+                    "invalid integer literal: " -> text.append t -> debug.fail
+            r -> result.unwrap -> val
+            val -> back
+
+@parse_quoted s:string
+    s -> text.trim -> t
+    t -> text.byte_length -> ln
+    ln < 2
+        yes ->
+            "expected quoted string literal, got: " -> text.append t -> debug.fail
+    t -> text.starts_with "\"" -> st
+    t -> text.ends_with "\"" -> en
+    st and en
+        yes ->
+            t -> text.bytes -> bs
+            empty_ints -> set out
+            1 -> set i
+            ln - 1 -> limit
+            loop limit
+                i >= limit
+                    yes ->
+                        stop
+                bs -> collections.at i | 0 -> b
+                b == 92
+                    yes ->
+                        i + 1 -> ni
+                        ni >= limit
+                            yes ->
+                                "dangling escape in string literal" -> debug.fail
+                        bs -> collections.at ni | 0 -> eb
+                        eb == 110
+                            yes ->
+                                out -> push_u8 10 -> out
+                            no ->
+                                eb == 114
+                                    yes ->
+                                        out -> push_u8 13 -> out
+                                    no ->
+                                        eb == 116
+                                            yes ->
+                                                out -> push_u8 9 -> out
+                                            no ->
+                                                out -> push_u8 eb -> out
+                        ni + 1 -> i
+                    no ->
+                        out -> push_u8 b -> out
+                        i + 1 -> i
+            out -> back
+        no ->
+            "expected double-quoted string literal, got: " -> text.append t -> debug.fail
+
+// Emit x86-64: mov dx, imm16; mov al, imm8; out dx, al
+@emit_port_out_u8 code0:list<int> port:int byte_val:int
+    code0 -> set code
+    // 66 ba <u16 port>
+    code -> push_u8 102 -> push_u8 186 -> push_u16 port -> code
+    // b0 <u8 val>
+    code -> push_u8 176 -> push_u8 byte_val -> code
+    // ee (out dx, al)
+    code -> push_u8 238 -> code
+    code -> back
+
+// Emit x86-64 volatile VGA text write: mov rdi, addr; mov word ptr [rdi + i*2], (0x0F00 | ch)
+@emit_vga_str code0:list<int> base_addr:int bytes:list<int>
+    code0 -> set code
+    // movabs rdi, base_addr (48 bf <u64>)
+    code -> push_u8 72 -> push_u8 191 -> push_u64 base_addr -> code
+    bytes -> collections.count -> bn
+    0 -> set i
+    loop bn
+        bytes -> collections.at i | 0 -> ch
+        i * 2 -> disp
+        // 66 c7 87 <disp32> <ch> <0x0f>
+        code -> push_u8 102 -> push_u8 199 -> push_u8 135 -> push_u32 disp -> push_u8 ch -> push_u8 15 -> code
+        i + 1 -> i
+    code -> back
+
+@build_multiboot2_segment kbody:list<int>
+    // Segment loaded at p_vaddr = p_paddr = 0x100000, p_offset = 0x1000
+    // Layout inside segment:
+    //   0x0000..0x0017: Multiboot2 header (24 B)
+    //   0x0018..0x0082: 32-bit -> 64-bit long mode trampoline (verified via gcc/objdump)
+    //   0x0090..0x0099: GDTR (limit=23, base=0x1000A0)
+    //   0x00A0..0x00B7: 64-bit GDT (null, code 0x08, data 0x10)
+    //   0x0100..end:    64-bit _kernel_main (seg setup + rsp=0x106000 + user body + cli;hlt loop)
+    empty_ints -> set seg
+
+    // Multiboot2 header (magic=0xE85250D6, arch=0, len=24, checksum=0x17ADAF12)
+    seg -> push_u8 214 -> push_u8 80 -> push_u8 82 -> push_u8 232 -> seg
+    seg -> push_u32 0 -> seg
+    seg -> push_u32 24 -> seg
+    seg -> push_u8 18 -> push_u8 175 -> push_u8 173 -> push_u8 23 -> seg
+    // End tag: type=0, flags=0, size=8
+    seg -> push_u16 0 -> push_u16 0 -> push_u32 8 -> seg
+
+    // 32-bit protected -> 64-bit long mode bootstrap (offset 0x18)
+    seg -> push_u8 250 -> push_u8 188 -> push_u8 0 -> push_u8 80 -> push_u8 16 -> push_u8 0 -> seg
+    seg -> push_u8 191 -> push_u8 0 -> push_u8 32 -> push_u8 16 -> push_u8 0 -> push_u8 49 -> push_u8 192 -> seg
+    seg -> push_u8 185 -> push_u8 0 -> push_u8 12 -> push_u8 0 -> push_u8 0 -> push_u8 243 -> push_u8 171 -> seg
+    seg -> push_u8 199 -> push_u8 5 -> push_u8 0 -> push_u8 32 -> push_u8 16 -> push_u8 0 -> push_u8 3 -> push_u8 48 -> push_u8 16 -> push_u8 0 -> seg
+    seg -> push_u8 199 -> push_u8 5 -> push_u8 0 -> push_u8 48 -> push_u8 16 -> push_u8 0 -> push_u8 3 -> push_u8 64 -> push_u8 16 -> push_u8 0 -> seg
+    seg -> push_u8 199 -> push_u8 5 -> push_u8 0 -> push_u8 64 -> push_u8 16 -> push_u8 0 -> push_u8 131 -> push_u8 0 -> push_u8 0 -> push_u8 0 -> seg
+    seg -> push_u8 15 -> push_u8 32 -> push_u8 224 -> push_u8 131 -> push_u8 200 -> push_u8 32 -> push_u8 15 -> push_u8 34 -> push_u8 224 -> seg
+    seg -> push_u8 184 -> push_u8 0 -> push_u8 32 -> push_u8 16 -> push_u8 0 -> push_u8 15 -> push_u8 34 -> push_u8 216 -> seg
+    seg -> push_u8 185 -> push_u8 128 -> push_u8 0 -> push_u8 0 -> push_u8 192 -> push_u8 15 -> push_u8 50 -> seg
+    seg -> push_u8 13 -> push_u8 0 -> push_u8 1 -> push_u8 0 -> push_u8 0 -> push_u8 15 -> push_u8 48 -> seg
+    seg -> push_u8 15 -> push_u8 32 -> push_u8 192 -> push_u8 13 -> push_u8 1 -> push_u8 0 -> push_u8 0 -> push_u8 128 -> push_u8 15 -> push_u8 34 -> push_u8 192 -> seg
+    // lgdt [0x100090]; ljmp 0x08:0x100100
+    seg -> push_u8 15 -> push_u8 1 -> push_u8 21 -> push_u8 144 -> push_u8 0 -> push_u8 16 -> push_u8 0 -> seg
+    seg -> push_u8 234 -> push_u8 0 -> push_u8 1 -> push_u8 16 -> push_u8 0 -> push_u8 8 -> push_u8 0 -> seg
+
+    // Pad to offset 0x90 (144)
+    seg -> collections.count -> cur1
+    144 - cur1 -> pad1
+    seg -> push_zeros pad1 -> seg
+
+    // GDTR at 0x100090: limit=23 (3 descriptors * 8 - 1), base=0x1000A0
+    seg -> push_u16 23 -> push_u64 1048736 -> seg
+
+    // Pad to offset 0xA0 (160)
+    seg -> collections.count -> cur2
+    160 - cur2 -> pad2
+    seg -> push_zeros pad2 -> seg
+
+    // GDT at 0x1000A0:
+    //   0x00: Null descriptor
+    seg -> push_u64 0 -> seg
+    //   0x08: 64-bit code descriptor (0x00AF9A000000FFFF)
+    seg -> push_u8 255 -> push_u8 255 -> push_u8 0 -> push_u8 0 -> push_u8 0 -> push_u8 154 -> push_u8 175 -> push_u8 0 -> seg
+    //   0x10: 64-bit data descriptor (0x00CF92000000FFFF)
+    seg -> push_u8 255 -> push_u8 255 -> push_u8 0 -> push_u8 0 -> push_u8 0 -> push_u8 146 -> push_u8 207 -> push_u8 0 -> seg
+
+    // Pad to offset 0x100 (256)
+    seg -> collections.count -> cur3
+    256 - cur3 -> pad3
+    seg -> push_zeros pad3 -> seg
+
+    // 64-bit long mode entry at 0x100100:
+    // mov ax, 0x10; mov ds, ax; mov es, ax; mov ss, ax; mov rsp, 0x106000
+    seg -> push_u8 102 -> push_u8 184 -> push_u8 16 -> push_u8 0 -> seg
+    seg -> push_u8 142 -> push_u8 216 -> push_u8 142 -> push_u8 192 -> push_u8 142 -> push_u8 208 -> seg
+    seg -> push_u8 72 -> push_u8 188 -> push_u64 1073152 -> seg
+
+    // Kernel instructions compiled from @kernel body
+    push_bytes seg kbody -> seg
+
+    // Safety halt tail: cli; hlt; jmp -3
+    seg -> push_u8 250 -> push_u8 244 -> push_u8 235 -> push_u8 253 -> seg
+    seg -> back
+
+@build_multiboot2_elf64 kbody:list<int>
+    kbody -> build_multiboot2_segment -> seg
+    seg -> collections.count -> seg_len
+
+    // ELF64 header (64 B) + 1 PT_LOAD RWX segment (p_offset=0x1000, p_vaddr=p_paddr=0x100000, entry=0x100018)
+    empty_ints -> set elf
+    elf -> push_u8 127 -> push_u8 69 -> push_u8 76 -> push_u8 70 -> elf
+    elf -> push_u8 2 -> push_u8 1 -> push_u8 1 -> push_zeros 9 -> elf
+    // ET_EXEC=2, EM_X86_64=62, EV_CURRENT=1
+    elf -> push_u16 2 -> push_u16 62 -> push_u32 1 -> elf
+    // e_entry = 0x100018 (1048600)
+    elf -> push_u64 1048600 -> elf
+    // e_phoff = 64, e_shoff = 0, e_flags = 0
+    elf -> push_u64 64 -> push_u64 0 -> push_u32 0 -> elf
+    // e_ehsize=64, e_phentsize=56, e_phnum=2 (PT_LOAD + PT_NOTE PVH), e_shentsize=0, e_shnum=0, e_shstrndx=0
+    elf -> push_u16 64 -> push_u16 56 -> push_u16 2 -> elf
+    elf -> push_u16 0 -> push_u16 0 -> push_u16 0 -> elf
+
+    // PT_LOAD: flags=7 (R|W|X for bare-metal page-table/trampoline simplicity)
+    elf -> push_u32 1 -> push_u32 7 -> elf
+    elf -> push_u64 4096 -> push_u64 1048576 -> push_u64 1048576 -> elf
+    elf -> push_u64 seg_len -> push_u64 40960 -> push_u64 4096 -> elf
+
+    // PT_NOTE (PVH XEN_ELFNOTE_PHYS32_ENTRY for direct QEMU -kernel boot):
+    // p_type=4, p_flags=4 (R), p_offset=0x200 (512), p_vaddr=p_paddr=0x200, p_filesz=p_memsz=20, p_align=4
+    elf -> push_u32 4 -> push_u32 4 -> elf
+    elf -> push_u64 512 -> push_u64 512 -> push_u64 512 -> elf
+    elf -> push_u64 20 -> push_u64 20 -> push_u64 4 -> elf
+
+    // Pad ELF header area to 0x200 (512 B) and write 20-byte PVH note
+    elf -> collections.count -> nlen0
+    512 - nlen0 -> npad
+    elf -> push_zeros npad -> elf
+    // namesz=4, descsz=4, type=18, name="Xen\0", desc=0x100018 (1048600)
+    elf -> push_u32 4 -> push_u32 4 -> push_u32 18 -> elf
+    elf -> push_u8 88 -> push_u8 101 -> push_u8 110 -> push_u8 0 -> elf
+    elf -> push_u32 1048600 -> elf
+
+    // Pad ELF header area to 0x1000 (4096 B)
+    elf -> collections.count -> hlen
+    4096 - hlen -> hpad
+    elf -> push_zeros hpad -> elf
+    push_bytes elf seg -> elf
+    elf -> back
+
+// Build a deterministic minimal PE32+ EFI_APPLICATION image (x86_64, Subsystem=10,
+// ImageBase=0x100000, Entry=RVA 0x1000, single W^X .text section at raw offset 0x200).
+// Appends `xor eax, eax; ret` (EFI_SUCCESS = 0) after kernel instructions.
+@build_uefi_pe32plus kbody:list<int>
+    empty_ints -> set text_buf
+    push_bytes text_buf kbody -> text_buf
+    // xor eax, eax; ret -> EFI_SUCCESS (0)
+    text_buf -> push_u8 49 -> push_u8 192 -> push_u8 195 -> text_buf
+    text_buf -> collections.count -> text_len
+
+    // FileAlignment = 512 (0x200)
+    text_len + 511 -> raw_tmp
+    raw_tmp / 512 -> raw_secs
+    raw_secs * 512 -> raw_sz
+    raw_sz - text_len -> text_pad
+
+    // SectionAlignment = 4096 (0x1000); SizeOfImage = 0x1000 + align_up_4096(raw_sz)
+    raw_sz + 4095 -> vtmp
+    vtmp / 4096 -> vpages
+    vpages * 4096 -> vspan
+    4096 + vspan -> size_of_image
+
+    empty_ints -> set pe
+    // DOS header (64 B): "MZ", e_lfanew = 0x80 (128) at offset 0x3C
+    pe -> push_u8 77 -> push_u8 90 -> push_zeros 58 -> pe
+    pe -> push_u32 128 -> pe
+    // DOS stub pad to 0x80 (64 B)
+    pe -> push_zeros 64 -> pe
+    // PE signature "PE\0\0" (4 B) at 0x80
+    pe -> push_u8 80 -> push_u8 69 -> push_u8 0 -> push_u8 0 -> pe
+    // COFF File Header (20 B) at 0x84:
+    // Machine=0x8664 (34404), NumberOfSections=1, TimeDateStamp=0, SymTable=0, NumSyms=0,
+    // SizeOfOptionalHeader=240 (0xF0), Characteristics=0x022E (558)
+    pe -> push_u16 34404 -> push_u16 1 -> push_u32 0 -> pe
+    pe -> push_u32 0 -> push_u32 0 -> pe
+    pe -> push_u16 240 -> push_u16 558 -> pe
+    // PE32+ Optional Header (240 B) at 0x98:
+    // Magic=0x020B (523), Linker=1.0, SizeOfCode=raw_sz, InitData=0, UninitData=0
+    pe -> push_u16 523 -> push_u8 1 -> push_u8 0 -> pe
+    pe -> push_u32 raw_sz -> push_u32 0 -> push_u32 0 -> pe
+    // AddressOfEntryPoint=0x1000, BaseOfCode=0x1000, ImageBase=0x100000
+    pe -> push_u32 4096 -> push_u32 4096 -> push_u64 1048576 -> pe
+    // SectionAlignment=0x1000, FileAlignment=0x200
+    pe -> push_u32 4096 -> push_u32 512 -> pe
+    // OS/Image/Subsystem versions + Win32VersionValue (16 B: 6*u16 + u32)
+    pe -> push_zeros 16 -> pe
+    // SizeOfImage (+56), SizeOfHeaders (+60)=0x200, CheckSum (+64)=0, Subsystem (+68)=10 (EFI_APPLICATION), DllChars (+70)=0
+    pe -> push_u32 size_of_image -> push_u32 512 -> push_u32 0 -> pe
+    pe -> push_u16 10 -> push_u16 0 -> pe
+    // Stack/Heap Reserve/Commit (32 B)
+    pe -> push_u64 65536 -> push_u64 4096 -> push_u64 65536 -> push_u64 4096 -> pe
+    // LoaderFlags=0, NumberOfRvaAndSizes=16, DataDirectory[16] (128 B)
+    pe -> push_u32 0 -> push_u32 16 -> push_zeros 128 -> pe
+    // Section Header ".text\0\0\0" (40 B) at 0x188:
+    pe -> push_u8 46 -> push_u8 116 -> push_u8 101 -> push_u8 120 -> push_u8 116 -> push_u8 0 -> push_u8 0 -> push_u8 0 -> pe
+    // VirtualSize=text_len, VirtualAddress=0x1000, SizeOfRawData=raw_sz, PointerToRawData=0x200
+    pe -> push_u32 text_len -> push_u32 4096 -> push_u32 raw_sz -> push_u32 512 -> pe
+    // Relocs=0, Lines=0, NumRelocs=0, NumLines=0, Characteristics=0x60000020 (CNT_CODE|MEM_EXECUTE|MEM_READ)
+    pe -> push_u32 0 -> push_u32 0 -> push_u16 0 -> push_u16 0 -> push_u32 1610612768 -> pe
+    // Pad headers to 0x200 (512 B)
+    pe -> collections.count -> phlen
+    512 - phlen -> phpad
+    pe -> push_zeros phpad -> pe
+    // Append .text body + alignment padding
+    push_bytes pe text_buf -> pe
+    pe -> push_zeros text_pad -> pe
+    pe -> back
+
+// Emit x86-64: mov dx, imm16; in al, dx
+@emit_port_in_u8 code0:list<int> port:int
+    code0 -> set code
+    // 66 ba <u16 port>; ec (in al, dx)
+    code -> push_u8 102 -> push_u8 186 -> push_u16 port -> push_u8 236 -> code
+    code -> back
+
+// Emit x86-64: mov dx, imm16; in ax, dx
+@emit_port_in_u16 code0:list<int> port:int
+    code0 -> set code
+    // 66 ba <u16 port>; 66 ed (in ax, dx)
+    code -> push_u8 102 -> push_u8 186 -> push_u16 port -> push_u8 102 -> push_u8 237 -> code
+    code -> back
+
+// Emit x86-64: mov dx, imm16; in eax, dx
+@emit_port_in_u32 code0:list<int> port:int
+    code0 -> set code
+    // 66 ba <u16 port>; ed (in eax, dx)
+    code -> push_u8 102 -> push_u8 186 -> push_u16 port -> push_u8 237 -> code
+    code -> back
+
+// Emit x86-64: mov dx, imm16; mov ax, imm16; out dx, ax
+@emit_port_out_u16 code0:list<int> port:int val:int
+    code0 -> set code
+    // 66 ba <u16 port>; 66 b8 <u16 val>; 66 ef (out dx, ax)
+    code -> push_u8 102 -> push_u8 186 -> push_u16 port -> push_u8 102 -> push_u8 184 -> push_u16 val -> push_u8 102 -> push_u8 239 -> code
+    code -> back
+
+// Emit x86-64: mov dx, imm16; mov eax, imm32; out dx, eax
+@emit_port_out_u32 code0:list<int> port:int val:int
+    code0 -> set code
+    // 66 ba <u16 port>; b8 <u32 val>; ef (out dx, eax)
+    code -> push_u8 102 -> push_u8 186 -> push_u16 port -> push_u8 184 -> push_u32 val -> push_u8 239 -> code
+    code -> back
+
+// Emit x86-64: movabs rdi, addr; mov byte ptr [rdi], imm8
+@emit_mmio_write_u8 code0:list<int> addr:int val:int
+    code0 -> set code
+    code -> push_u8 72 -> push_u8 191 -> push_u64 addr -> code
+    code -> push_u8 198 -> push_u8 7 -> push_u8 val -> code
+    code -> back
+
+// Emit x86-64: movabs rdi, addr; mov dword ptr [rdi], imm32
+@emit_mmio_write_u32 code0:list<int> addr:int val:int
+    code0 -> set code
+    code -> push_u8 72 -> push_u8 191 -> push_u64 addr -> code
+    code -> push_u8 199 -> push_u8 7 -> push_u32 val -> code
+    code -> back
+
+// Emit x86-64: movabs rdi, addr; movzx eax, byte ptr [rdi]
+@emit_mmio_read_u8 code0:list<int> addr:int
+    code0 -> set code
+    code -> push_u8 72 -> push_u8 191 -> push_u64 addr -> code
+    code -> push_u8 15 -> push_u8 182 -> push_u8 7 -> code
+    code -> back
+
+// Emit x86-64: movabs rdi, addr; mov eax, dword ptr [rdi]
+@emit_mmio_read_u32 code0:list<int> addr:int
+    code0 -> set code
+    code -> push_u8 72 -> push_u8 191 -> push_u64 addr -> code
+    code -> push_u8 139 -> push_u8 7 -> code
+    code -> back
+
+// Emit x86-64: movabs rdi, addr; movzx eax, word ptr [rdi]
+@emit_mmio_read_u16 code0:list<int> addr:int
+    code0 -> set code
+    code -> push_u8 72 -> push_u8 191 -> push_u64 addr -> code
+    code -> push_u8 15 -> push_u8 183 -> push_u8 7 -> code
+    code -> back
+
+// Emit x86-64: movabs rdi, addr; mov word ptr [rdi], imm16
+@emit_mmio_write_u16 code0:list<int> addr:int val:int
+    code0 -> set code
+    code -> push_u8 72 -> push_u8 191 -> push_u64 addr -> code
+    code -> push_u8 102 -> push_u8 199 -> push_u8 7 -> push_u16 val -> code
+    code -> back
+
+// Emit x86-64: movabs rdi, addr; mov rax, qword ptr [rdi]
+@emit_mmio_read_u64 code0:list<int> addr:int
+    code0 -> set code
+    code -> push_u8 72 -> push_u8 191 -> push_u64 addr -> code
+    code -> push_u8 72 -> push_u8 139 -> push_u8 7 -> code
+    code -> back
+
+// Emit x86-64: movabs rdi, addr; movabs rax, imm64; mov qword ptr [rdi], rax
+@emit_mmio_write_u64 code0:list<int> addr:int val:int
+    code0 -> set code
+    code -> push_u8 72 -> push_u8 191 -> push_u64 addr -> code
+    code -> push_u8 72 -> push_u8 184 -> push_u64 val -> code
+    code -> push_u8 72 -> push_u8 137 -> push_u8 7 -> code
+    code -> back
+
+// Emit x86-64: movabs rdi, addr; lgdt [rdi]
+@emit_cpu_lgdt code0:list<int> addr:int
+    code0 -> set code
+    code -> push_u8 72 -> push_u8 191 -> push_u64 addr -> code
+    code -> push_u8 15 -> push_u8 1 -> push_u8 23 -> code
+    code -> back
+
+// Emit x86-64: movabs rdi, addr; lidt [rdi]
+@emit_cpu_lidt code0:list<int> addr:int
+    code0 -> set code
+    code -> push_u8 72 -> push_u8 191 -> push_u64 addr -> code
+    code -> push_u8 15 -> push_u8 1 -> push_u8 31 -> code
+    code -> back
+
+// Emit x86-64: movabs rdi, addr; sgdt [rdi]
+@emit_cpu_sgdt code0:list<int> addr:int
+    code0 -> set code
+    code -> push_u8 72 -> push_u8 191 -> push_u64 addr -> code
+    code -> push_u8 15 -> push_u8 1 -> push_u8 7 -> code
+    code -> back
+
+// Emit x86-64: movabs rdi, addr; sidt [rdi]
+@emit_cpu_sidt code0:list<int> addr:int
+    code0 -> set code
+    code -> push_u8 72 -> push_u8 191 -> push_u64 addr -> code
+    code -> push_u8 15 -> push_u8 1 -> push_u8 15 -> code
+    code -> back
+
+// Emit x86-64: movabs rdi, addr; invlpg [rdi]
+@emit_cpu_invlpg code0:list<int> addr:int
+    code0 -> set code
+    code -> push_u8 72 -> push_u8 191 -> push_u64 addr -> code
+    code -> push_u8 15 -> push_u8 1 -> push_u8 63 -> code
+    code -> back
+
+// Emit x86-64 register-indirect 0F 01 /ext [reg] (sgdt=0, sidt=1, lgdt=2, lidt=3, invlpg=7)
+@emit_cpu_dt_reg code0:list<int> op_ext:int reg_name:string
+    code0 -> set code
+    reg_name -> text.trim -> r
+    0 - 1 -> set rnum
+    0 -> set rex_b
+    r == "rax"
+        yes ->
+            0 -> rnum
+    r == "rcx"
+        yes ->
+            1 -> rnum
+    r == "rdx"
+        yes ->
+            2 -> rnum
+    r == "rbx"
+        yes ->
+            3 -> rnum
+    r == "rsp"
+        yes ->
+            4 -> rnum
+    r == "rbp"
+        yes ->
+            5 -> rnum
+    r == "rsi"
+        yes ->
+            6 -> rnum
+    r == "rdi"
+        yes ->
+            7 -> rnum
+    r == "r8"
+        yes ->
+            0 -> rnum
+            1 -> rex_b
+    r == "r9"
+        yes ->
+            1 -> rnum
+            1 -> rex_b
+    r == "r10"
+        yes ->
+            2 -> rnum
+            1 -> rex_b
+    r == "r11"
+        yes ->
+            3 -> rnum
+            1 -> rex_b
+    r == "r12"
+        yes ->
+            4 -> rnum
+            1 -> rex_b
+    r == "r13"
+        yes ->
+            5 -> rnum
+            1 -> rex_b
+    r == "r14"
+        yes ->
+            6 -> rnum
+            1 -> rex_b
+    r == "r15"
+        yes ->
+            7 -> rnum
+            1 -> rex_b
+    rnum < 0
+        yes ->
+            "unsupported register for descriptor/invlpg intrinsic: " -> text.append r -> debug.fail
+    rex_b == 1
+        yes ->
+            code -> push_u8 65 -> code
+    code -> push_u8 15 -> push_u8 1 -> code
+    rnum == 4
+        yes ->
+            op_ext * 8 + 4 -> modrm
+            code -> push_u8 modrm -> push_u8 36 -> code
+            code -> back
+    rnum == 5
+        yes ->
+            64 + op_ext * 8 + 5 -> modrm
+            code -> push_u8 modrm -> push_u8 0 -> code
+            code -> back
+    op_ext * 8 + rnum -> modrm
+    code -> push_u8 modrm -> code
+    code -> back
+
+// Emit x86-64 iretq stack frame: push ss, rsp, rflags, cs, rip (top of stack = rip)
+@emit_cpu_iretq_frame code0:list<int> rip_v:int cs_v:int rflags_v:int rsp_v:int ss_v:int
+    code0 -> set code
+    code -> push_u8 72 -> push_u8 184 -> push_u64 ss_v -> push_u8 80 -> code
+    code -> push_u8 72 -> push_u8 184 -> push_u64 rsp_v -> push_u8 80 -> code
+    code -> push_u8 72 -> push_u8 184 -> push_u64 rflags_v -> push_u8 80 -> code
+    code -> push_u8 72 -> push_u8 184 -> push_u64 cs_v -> push_u8 80 -> code
+    code -> push_u8 72 -> push_u8 184 -> push_u64 rip_v -> push_u8 80 -> code
+    code -> back
+
+// Emit x86-64 bounds/overflow-checked pointer arithmetic into rax:
+//   off = index * stride (unsigned; jo -> ud2)
+//   cmp off, limit_bytes (jae -> ud2)
+//   rax = base + off (unsigned; jb -> ud2)
+@emit_ptr_add_checked code0:list<int> base_v:int idx_v:int stride_v:int limit_v:int
+    code0 -> set code
+    // movabs rax, idx_v; movabs rcx, stride_v; mul rcx; jo +32 (trap)
+    code -> push_u8 72 -> push_u8 184 -> push_u64 idx_v -> code
+    code -> push_u8 72 -> push_u8 185 -> push_u64 stride_v -> code
+    code -> push_u8 72 -> push_u8 247 -> push_u8 225 -> code
+    code -> push_u8 112 -> push_u8 32 -> code
+    // movabs rcx, limit_v; cmp rax, rcx; jae +17 (trap)
+    code -> push_u8 72 -> push_u8 185 -> push_u64 limit_v -> code
+    code -> push_u8 72 -> push_u8 57 -> push_u8 200 -> code
+    code -> push_u8 115 -> push_u8 17 -> code
+    // movabs rcx, base_v; add rax, rcx; jb +2 (trap); jmp +2 (ok); ud2
+    code -> push_u8 72 -> push_u8 185 -> push_u64 base_v -> code
+    code -> push_u8 72 -> push_u8 1 -> push_u8 200 -> code
+    code -> push_u8 114 -> push_u8 2 -> code
+    code -> push_u8 235 -> push_u8 2 -> code
+    code -> push_u8 15 -> push_u8 11 -> code
+    code -> back
+
+// Emit x86-64 64-bit IDT setup (256 entries at 0x107000, IDTR at 0x108000):
+// installs #DE (0), #BP (3, prints "IDT_OK\n" and returns via iretq), #GP (13), #PF (14),
+// loads IDTR via lidt, and triggers `int 3` selftest (230 B, 0 syscall bytes).
+@emit_idt_selftest code0:list<int>
+    code0 -> set code
+    [191, 0, 112, 16, 0, 49, 192, 185, 0, 2, 0, 0, 243, 72, 171, 72, 141, 5, 157, 0, 0, 0, 191, 0, 112, 16, 0, 232, 76, 0, 0, 0, 72, 141, 5, 109, 0, 0, 0, 191, 48, 112, 16, 0, 232, 59, 0, 0, 0, 72, 141, 5, 140, 0, 0, 0, 191, 208, 112, 16, 0, 232, 42, 0, 0, 0, 72, 141, 5, 140, 0, 0, 0, 191, 224, 112, 16, 0, 232, 25, 0, 0, 0, 187, 0, 128, 16, 0, 102, 199, 3, 255, 15, 72, 199, 67, 2, 0, 112, 16, 0, 15, 1, 27, 205, 3, 235, 122, 102, 137, 7, 102, 199, 71, 2, 8, 0, 198, 71, 4, 0, 198, 71, 5, 142, 72, 193, 232, 16, 102, 137, 71, 6, 72, 193, 232, 16, 137, 71, 8, 199, 71, 12, 0, 0, 0, 0, 195, 80, 82, 102, 186, 248, 3, 176, 73, 238, 176, 68, 238, 176, 84, 238, 176, 95, 238, 176, 79, 238, 176, 75, 238, 176, 10, 238, 90, 88, 72, 207, 102, 186, 248, 3, 176, 68, 238, 176, 69, 238, 176, 10, 238, 250, 244, 235, 252, 102, 186, 248, 3, 176, 71, 238, 176, 80, 238, 176, 10, 238, 250, 244, 235, 252, 102, 186, 248, 3, 176, 80, 238, 176, 70, 238, 176, 10, 238, 250, 244, 235, 252] -> stub
+    push_bytes code stub -> code
+    code -> back
+
+// Emit x86-64 64-bit bitmap physical page allocator selftest (128 x 4 KiB frames at 0x110000,
+// bitmap at 0x109000): tests alloc, free, reuse, double-free reject, unaligned/OOB reject.
+// Prints "PMM_OK\n" on COM1 (0x3F8) iff all checks pass (329 B, 0 syscall bytes).
+@emit_pmm_selftest code0:list<int>
+    code0 -> set code
+    [187, 0, 144, 16, 0, 72, 199, 3, 0, 0, 0, 0, 72, 199, 67, 8, 0, 0, 0, 0, 232, 201, 0, 0, 0, 72, 61, 0, 0, 17, 0, 15, 133, 154, 0, 0, 0, 73, 137, 196, 232, 181, 0, 0, 0, 72, 61, 0, 16, 17, 0, 15, 133, 134, 0, 0, 0, 76, 137, 231, 232, 210, 0, 0, 0, 72, 133, 192, 117, 121, 232, 151, 0, 0, 0, 72, 61, 0, 0, 17, 0, 117, 108, 73, 137, 198, 76, 137, 247, 232, 181, 0, 0, 0, 72, 133, 192, 117, 92, 76, 137, 247, 232, 168, 0, 0, 0, 72, 131, 248, 255, 117, 78, 191, 1, 0, 17, 0, 232, 152, 0, 0, 0, 72, 131, 248, 255, 117, 62, 191, 0, 0, 16, 0, 232, 136, 0, 0, 0, 72, 131, 248, 255, 117, 46, 191, 0, 0, 25, 0, 232, 120, 0, 0, 0, 72, 131, 248, 255, 117, 30, 102, 186, 248, 3, 176, 80, 238, 176, 77, 238, 176, 77, 238, 176, 95, 238, 176, 79, 238, 176, 75, 238, 176, 10, 238, 233, 138, 0, 0, 0, 102, 186, 248, 3, 176, 80, 238, 176, 77, 238, 176, 77, 238, 176, 95, 238, 176, 70, 238, 176, 65, 238, 176, 73, 238, 176, 76, 238, 176, 10, 238, 250, 244, 235, 252, 187, 0, 144, 16, 0, 72, 49, 201, 72, 129, 249, 128, 0, 0, 0, 125, 29, 72, 15, 163, 11, 114, 18, 72, 15, 171, 11, 72, 137, 200, 72, 193, 224, 12, 72, 5, 0, 0, 17, 0, 195, 72, 255, 193, 235, 218, 49, 192, 195, 72, 247, 199, 255, 15, 0, 0, 117, 37, 72, 137, 248, 72, 45, 0, 0, 17, 0, 124, 26, 72, 193, 232, 12, 72, 61, 128, 0, 0, 0, 125, 14, 187, 0, 144, 16, 0, 72, 15, 179, 3, 115, 3, 49, 192, 195, 72, 199, 192, 255, 255, 255, 255, 195] -> stub
+    push_bytes code stub -> code
+    code -> back
+
+// Emit x86-64 4-level paging selftest (maps VA 0x400000 -> PA 0x113000 via PD[2]+PT[0],
+// verifies alias write/read, unmaps + invlpg, remaps -> 0x114000 + isolation check, reloads CR3).
+// Prints "PAGING_OK\n" on COM1 (0x3F8) iff all checks pass (267 B, 0 syscall bytes).
+@emit_paging_selftest code0:list<int>
+    code0 -> set code
+    [191, 0, 32, 17, 0, 49, 192, 185, 0, 2, 0, 0, 243, 72, 171, 184, 3, 32, 17, 0, 72, 137, 4, 37, 16, 64, 16, 0, 184, 3, 48, 17, 0, 72, 137, 4, 37, 0, 32, 17, 0, 72, 199, 4, 37, 0, 48, 17, 0, 0, 0, 0, 0, 72, 199, 4, 37, 0, 64, 17, 0, 0, 0, 0, 0, 191, 0, 0, 64, 0, 15, 1, 63, 73, 184, 190, 186, 254, 202, 239, 190, 173, 222, 76, 137, 7, 76, 57, 4, 37, 0, 48, 17, 0, 117, 127, 72, 199, 4, 37, 0, 32, 17, 0, 0, 0, 0, 0, 15, 1, 63, 72, 131, 60, 37, 0, 32, 17, 0, 0, 117, 101, 184, 3, 64, 17, 0, 72, 137, 4, 37, 0, 32, 17, 0, 15, 1, 63, 73, 185, 240, 222, 188, 154, 120, 86, 52, 18, 76, 137, 15, 76, 57, 12, 37, 0, 64, 17, 0, 117, 62, 76, 57, 4, 37, 0, 48, 17, 0, 117, 52, 184, 0, 32, 16, 0, 15, 34, 216, 15, 32, 219, 72, 57, 195, 117, 36, 102, 186, 248, 3, 176, 80, 238, 176, 65, 238, 176, 71, 238, 176, 73, 238, 176, 78, 238, 176, 71, 238, 176, 95, 238, 176, 79, 238, 176, 75, 238, 176, 10, 238, 235, 44, 102, 186, 248, 3, 176, 80, 238, 176, 65, 238, 176, 71, 238, 176, 73, 238, 176, 78, 238, 176, 71, 238, 176, 95, 238, 176, 70, 238, 176, 65, 238, 176, 73, 238, 176, 76, 238, 176, 10, 238, 250, 244, 235, 252] -> stub
+    push_bytes code stub -> code
+    code -> back
+
+// Emit x86-64 2-task round-robin kernel context-switch selftest (TCBs at 0x115000,
+// stacks at 0x117000 & 0x118000): saves/restores rbp, rbx, r12-r15 across main->A->B->A->B->main.
+// Prints "SCHED_OK\n" on COM1 (0x3F8) iff trace count==4 and order==0x66 (390 B, 0 syscall bytes).
+@emit_sched_selftest code0:list<int>
+    code0 -> set code
+    [72, 199, 4, 37, 32, 80, 17, 0, 0, 0, 0, 0, 72, 199, 4, 37, 40, 80, 17, 0, 0, 0, 0, 0, 72, 141, 5, 199, 0, 0, 0, 191, 0, 112, 17, 0, 72, 131, 239, 8, 72, 137, 7, 49, 201, 72, 131, 239, 48, 72, 137, 15, 72, 137, 79, 8, 72, 137, 79, 16, 72, 137, 79, 24, 72, 137, 79, 32, 72, 137, 79, 40, 72, 137, 60, 37, 8, 80, 17, 0, 72, 141, 5, 192, 0, 0, 0, 191, 0, 128, 17, 0, 72, 131, 239, 8, 72, 137, 7, 72, 131, 239, 48, 72, 137, 15, 72, 137, 79, 8, 72, 137, 79, 16, 72, 137, 79, 24, 72, 137, 79, 32, 72, 137, 79, 40, 72, 137, 60, 37, 16, 80, 17, 0, 191, 0, 80, 17, 0, 190, 8, 80, 17, 0, 232, 179, 0, 0, 0, 191, 0, 80, 17, 0, 190, 8, 80, 17, 0, 232, 164, 0, 0, 0, 72, 131, 60, 37, 32, 80, 17, 0, 4, 15, 133, 176, 0, 0, 0, 72, 131, 60, 37, 40, 80, 17, 0, 102, 15, 133, 161, 0, 0, 0, 102, 186, 248, 3, 176, 83, 238, 176, 67, 238, 176, 72, 238, 176, 69, 238, 176, 68, 238, 176, 95, 238, 176, 79, 238, 176, 75, 238, 176, 10, 238, 233, 160, 0, 0, 0, 72, 255, 4, 37, 32, 80, 17, 0, 72, 139, 4, 37, 40, 80, 17, 0, 72, 193, 224, 2, 72, 131, 200, 1, 72, 137, 4, 37, 40, 80, 17, 0, 191, 8, 80, 17, 0, 190, 16, 80, 17, 0, 232, 51, 0, 0, 0, 235, 207, 72, 255, 4, 37, 32, 80, 17, 0, 72, 139, 4, 37, 40, 80, 17, 0, 72, 193, 224, 2, 72, 131, 200, 2, 72, 137, 4, 37, 40, 80, 17, 0, 191, 16, 80, 17, 0, 190, 0, 80, 17, 0, 232, 2, 0, 0, 0, 235, 207, 85, 83, 65, 84, 65, 85, 65, 86, 65, 87, 72, 137, 39, 72, 139, 38, 65, 95, 65, 94, 65, 93, 65, 92, 91, 93, 195, 102, 186, 248, 3, 176, 83, 238, 176, 67, 238, 176, 72, 238, 176, 95, 238, 176, 70, 238, 176, 65, 238, 176, 73, 238, 176, 76, 238, 176, 10, 238, 250, 244, 235, 252] -> stub
+    push_bytes code stub -> code
+    code -> back
+
+// Emit x86-64 capability-gated kernel syscall dispatcher selftest (default-deny, -101 on denied):
+// tests SYS_SERIAL_PUT (CAP=1), SYS_PMM_STAT (CAP=2), SYS_MEM_MAP (CAP=4), and unknown syscall 99.
+// Prints "KCAP_OK\n" on COM1 (0x3F8) iff all 6 checks pass (275 B, 0 syscall bytes).
+@emit_kcap_selftest code0:list<int>
+    code0 -> set code
+    [49, 255, 190, 1, 0, 0, 0, 232, 158, 0, 0, 0, 72, 131, 248, 155, 15, 133, 215, 0, 0, 0, 191, 1, 0, 0, 0, 190, 1, 0, 0, 0, 232, 133, 0, 0, 0, 72, 133, 192, 15, 133, 191, 0, 0, 0, 191, 1, 0, 0, 0, 190, 2, 0, 0, 0, 232, 109, 0, 0, 0, 72, 131, 248, 155, 15, 133, 166, 0, 0, 0, 191, 3, 0, 0, 0, 190, 2, 0, 0, 0, 232, 84, 0, 0, 0, 72, 61, 128, 0, 0, 0, 15, 133, 139, 0, 0, 0, 191, 3, 0, 0, 0, 190, 3, 0, 0, 0, 232, 57, 0, 0, 0, 72, 131, 248, 155, 117, 118, 191, 255, 255, 0, 0, 190, 99, 0, 0, 0, 232, 36, 0, 0, 0, 72, 131, 248, 155, 117, 97, 102, 186, 248, 3, 176, 75, 238, 176, 67, 238, 176, 65, 238, 176, 80, 238, 176, 95, 238, 176, 79, 238, 176, 75, 238, 176, 10, 238, 235, 105, 72, 131, 254, 1, 116, 14, 72, 131, 254, 2, 116, 20, 72, 131, 254, 3, 116, 29, 235, 39, 72, 247, 199, 1, 0, 0, 0, 116, 30, 49, 192, 195, 72, 247, 199, 2, 0, 0, 0, 116, 18, 184, 128, 0, 0, 0, 195, 72, 247, 199, 4, 0, 0, 0, 116, 3, 49, 192, 195, 72, 199, 192, 155, 255, 255, 255, 195, 102, 186, 248, 3, 176, 75, 238, 176, 67, 238, 176, 65, 238, 176, 80, 238, 176, 95, 238, 176, 70, 238, 176, 65, 238, 176, 73, 238, 176, 76, 238, 176, 10, 238, 250, 244, 235, 252] -> stub
+    push_bytes code stub -> code
+    code -> back
+
+@compile_kernel_body src:string
+    src -> text.split "\n" -> lines
+    lines -> collections.count -> nlines
+    false -> set saw_nostd
+    false -> set saw_kernel
+    false -> set in_packed
+    "" -> set cur_st_name
+    0 -> set cur_st_off
+    empty_int_map -> set st_sizes
+    empty_int_map -> set st_field_offs
+    empty_int_map -> set global_addrs
+    empty_int_map -> set global_widths
+    [] -> set global_names
+    empty_ints -> set kbody
+    0 -> set i
+    loop nlines
+        lines -> collections.at i | "" -> raw
+        raw -> text.trim -> line
+        line -> text.is_empty -> is_empty
+        line -> text.starts_with "//" -> is_comment
+        is_empty or is_comment
+            yes ->
+                i + 1 -> i
+                next
+        // Reject forbidden hosted OS imports & syscalls
+        line -> text.starts_with "use " -> is_use
+        is_use
+            yes ->
+                "freestanding @no_std rejects OS module import: " -> text.append line -> debug.fail
+        line -> text.contains "syscall" -> has_sc
+        has_sc
+            yes ->
+                "freestanding @no_std rejects Linux syscall: " -> text.append line -> debug.fail
+        line == "@no_std"
+            yes ->
+                true -> saw_nostd
+                i + 1 -> i
+                next
+        line == "@kernel"
+            yes ->
+                true -> saw_kernel
+                i + 1 -> i
+                next
+        saw_nostd == false -> no_std_miss
+        saw_kernel == false -> kern_miss
+        no_std_miss or kern_miss
+            yes ->
+                "freestanding kernel requires @no_std and @kernel headers before: " -> text.append line -> debug.fail
+        line -> text.starts_with "@global " -> is_global_decl
+        is_global_decl
+            yes ->
+                line -> text.replace "@global " "" -> text.trim -> decl_rest
+                decl_rest -> text.split " " -> decl_parts
+                decl_parts -> collections.count -> decl_count
+                decl_count != 3
+                    yes ->
+                        "fixed-address global syntax: @global <name> <u8|u16|u32|u64> <address>" -> debug.fail
+                decl_parts -> collections.at 0 | "" -> global_name
+                decl_parts -> collections.at 1 | "" -> global_type
+                decl_parts -> collections.at 2 | "" -> global_addr_s
+                global_name -> fs_valid_global_name -> name_ok
+                name_ok == false
+                    yes ->
+                        "invalid fixed-address global name: " -> text.append global_name -> debug.fail
+                global_addrs -> collections.contains_key global_name -> global_exists
+                global_exists
+                    yes ->
+                        "duplicate fixed-address global: " -> text.append global_name -> debug.fail
+                global_type -> fs_global_width -> global_width
+                global_addr_s -> parse_uint -> global_addr
+                global_addr <= 0
+                    yes ->
+                        "fixed-address global address must be greater than zero: " -> text.append global_name -> debug.fail
+                global_addr % global_width -> addr_remainder
+                addr_remainder != 0
+                    yes ->
+                        "fixed-address global is not naturally aligned: " -> text.append global_name -> debug.fail
+                global_addr + global_width -> global_end
+                global_end <= global_addr
+                    yes ->
+                        "fixed-address global address range overflow: " -> text.append global_name -> debug.fail
+                global_names -> loop old_global
+                    global_addrs -> collections.get_or old_global 0 -> old_addr
+                    global_widths -> collections.get_or old_global 0 -> old_width
+                    old_addr + old_width -> old_end
+                    global_addr < old_end -> starts_before_old_end
+                    old_addr < global_end -> old_starts_before_new_end
+                    starts_before_old_end and old_starts_before_new_end -> overlaps
+                    overlaps
+                        yes ->
+                            "overlapping fixed-address globals: " -> text.append old_global -> text.append " and " -> text.append global_name -> debug.fail
+                global_addrs -> collections.put global_name global_addr -> global_addrs
+                global_widths -> collections.put global_name global_width -> global_widths
+                global_names -> collections.add global_name -> global_names
+                i + 1 -> i
+                next
+        in_packed
+            yes ->
+                line == "}"
+                    yes ->
+                        st_sizes -> collections.put cur_st_name cur_st_off -> st_sizes
+                        false -> in_packed
+                        "" -> cur_st_name
+                        0 -> cur_st_off
+                        i + 1 -> i
+                        next
+                line -> text.contains ":" -> has_col
+                has_col == false
+                    yes ->
+                        "invalid @packed field declaration (expected name:type): " -> text.append line -> debug.fail
+                line -> text.split ":" -> fparts
+                fparts -> collections.at 0 | "" -> fname_r
+                fparts -> collections.at 1 | "" -> ftype_r
+                fname_r -> text.trim -> fname
+                ftype_r -> text.trim -> ftype_s
+                ftype_s -> text.replace "," "" -> text.trim -> ftype
+                fname -> text.is_empty -> fn_emp
+                fn_emp
+                    yes ->
+                        "empty field name in @packed struct: " -> text.append cur_st_name -> debug.fail
+                ftype -> fs_type_size -> fsz
+                cur_st_name -> text.append "." -> text.append fname -> fkey
+                st_field_offs -> collections.put fkey cur_st_off -> st_field_offs
+                cur_st_off + fsz -> cur_st_off
+                i + 1 -> i
+                next
+        line -> text.starts_with "@packed struct " -> is_pk_st
+        is_pk_st
+            yes ->
+                line -> text.replace "@packed struct " "" -> text.trim -> st_rest
+                st_rest -> text.replace "{" "" -> text.trim -> st_nm
+                st_nm -> text.is_empty -> sn_emp
+                sn_emp
+                    yes ->
+                        "empty @packed struct name" -> debug.fail
+                st_nm -> cur_st_name
+                0 -> cur_st_off
+                true -> in_packed
+                i + 1 -> i
+                next
+        line -> text.starts_with "assert_size " -> is_asz
+        is_asz
+            yes ->
+                line -> text.replace "assert_size " "" -> text.trim -> asz_r
+                asz_r -> text.split " " -> asz_p
+                asz_p -> collections.at 0 | "" -> asz_nm
+                asz_p -> collections.at 1 | "" -> asz_exp_s
+                asz_exp_s -> text.trim -> parse_uint -> asz_exp
+                st_sizes -> collections.contains_key asz_nm -> has_st
+                has_st == false
+                    yes ->
+                        "unknown @packed struct in assert_size: " -> text.append asz_nm -> debug.fail
+                st_sizes -> collections.get_or asz_nm 0 -> asz_act
+                asz_act != asz_exp
+                    yes ->
+                        asz_act -> convert.to_str -> act_s
+                        asz_exp -> convert.to_str -> exp_s
+                        "assert_size failed for " -> text.append asz_nm -> text.append ": actual=" -> text.append act_s -> text.append " expected=" -> text.append exp_s -> debug.fail
+                i + 1 -> i
+                next
+        line -> text.starts_with "assert_offset " -> is_aof
+        is_aof
+            yes ->
+                line -> text.replace "assert_offset " "" -> text.trim -> aof_r
+                aof_r -> text.split " " -> aof_p
+                aof_p -> collections.at 0 | "" -> aof_nm
+                aof_p -> collections.at 1 | "" -> aof_fl
+                aof_p -> collections.at 2 | "" -> aof_exp_s
+                aof_exp_s -> text.trim -> parse_uint -> aof_exp
+                aof_nm -> text.append "." -> text.append aof_fl -> aof_key
+                st_field_offs -> collections.contains_key aof_key -> has_fk
+                has_fk == false
+                    yes ->
+                        "unknown @packed field in assert_offset: " -> text.append aof_key -> debug.fail
+                st_field_offs -> collections.get_or aof_key 0 -> aof_act
+                aof_act != aof_exp
+                    yes ->
+                        aof_act -> convert.to_str -> act_s
+                        aof_exp -> convert.to_str -> exp_s
+                        "assert_offset failed for " -> text.append aof_key -> text.append ": actual=" -> text.append act_s -> text.append " expected=" -> text.append exp_s -> debug.fail
+                i + 1 -> i
+                next
+        false -> set handled
+        line -> text.starts_with "global.load " -> is_global_load
+        is_global_load
+            yes ->
+                line -> text.replace "global.load " "" -> text.trim -> global_name
+                global_addrs -> collections.contains_key global_name -> global_known
+                global_known == false
+                    yes ->
+                        "unknown fixed-address global: " -> text.append global_name -> debug.fail
+                global_addrs -> collections.get_or global_name 0 -> global_addr
+                global_widths -> collections.get_or global_name 0 -> global_width
+                kbody -> emit_global_load global_addr global_width -> kbody
+                true -> handled
+        line -> text.starts_with "global.store " -> is_global_store
+        is_global_store
+            yes ->
+                line -> text.replace "global.store " "" -> text.trim -> store_rest
+                store_rest -> text.split " " -> store_parts
+                store_parts -> collections.count -> store_count
+                store_count < 1
+                    yes ->
+                        "global.store requires a declared global name" -> debug.fail
+                store_count > 2
+                    yes ->
+                        "global.store syntax: global.store <name> [integer_literal]" -> debug.fail
+                store_parts -> collections.at 0 | "" -> global_name
+                global_addrs -> collections.contains_key global_name -> global_known
+                global_known == false
+                    yes ->
+                        "unknown fixed-address global: " -> text.append global_name -> debug.fail
+                global_addrs -> collections.get_or global_name 0 -> global_addr
+                global_widths -> collections.get_or global_name 0 -> global_width
+                store_count == 1
+                    yes ->
+                        kbody -> emit_global_store_rax global_addr global_width -> kbody
+                    no ->
+                        store_parts -> collections.at 1 | "" -> value_s
+                        value_s -> parse_uint -> value
+                        global_width == 1
+                            yes ->
+                                kbody -> emit_mmio_write_u8 global_addr value -> kbody
+                        global_width == 2
+                            yes ->
+                                kbody -> emit_mmio_write_u16 global_addr value -> kbody
+                        global_width == 4
+                            yes ->
+                                kbody -> emit_mmio_write_u32 global_addr value -> kbody
+                        global_width == 8
+                            yes ->
+                                kbody -> emit_mmio_write_u64 global_addr value -> kbody
+                true -> handled
+        line -> text.starts_with "global.assert " -> is_global_assert
+        is_global_assert
+            yes ->
+                line -> text.replace "global.assert " "" -> text.trim -> assert_rest
+                assert_rest -> text.split " " -> assert_parts
+                assert_parts -> collections.count -> assert_count
+                assert_count != 2
+                    yes ->
+                        "global.assert syntax: global.assert <name> <integer_literal>" -> debug.fail
+                assert_parts -> collections.at 0 | "" -> global_name
+                assert_parts -> collections.at 1 | "" -> expected_s
+                global_addrs -> collections.contains_key global_name -> global_known
+                global_known == false
+                    yes ->
+                        "unknown fixed-address global: " -> text.append global_name -> debug.fail
+                global_addrs -> collections.get_or global_name 0 -> global_addr
+                global_widths -> collections.get_or global_name 0 -> global_width
+                expected_s -> parse_uint -> expected
+                global_width == 1
+                    yes ->
+                        expected % 256 -> expected
+                global_width == 2
+                    yes ->
+                        expected % 65536 -> expected
+                global_width == 4
+                    yes ->
+                        expected % 4294967296 -> expected
+                kbody -> emit_global_assert global_addr global_width expected -> kbody
+                true -> handled
+        line == "cpu.cli"
+            yes ->
+                kbody -> push_u8 250 -> kbody
+                true -> handled
+        line == "cpu.sti"
+            yes ->
+                kbody -> push_u8 251 -> kbody
+                true -> handled
+        line == "cpu.nop"
+            yes ->
+                kbody -> push_u8 144 -> kbody
+                true -> handled
+        line == "cpu.pause"
+            yes ->
+                kbody -> push_u8 243 -> push_u8 144 -> kbody
+                true -> handled
+        line == "cpu.hlt"
+            yes ->
+                kbody -> push_u8 244 -> push_u8 235 -> push_u8 253 -> kbody
+                true -> handled
+        line == "cpu.ret"
+            yes ->
+                kbody -> push_u8 195 -> kbody
+                true -> handled
+        line == "cpu.rdtsc"
+            yes ->
+                // rdtsc (0F 31)
+                kbody -> push_u8 15 -> push_u8 49 -> kbody
+                true -> handled
+        line == "cpu.cr3_read"
+            yes ->
+                // mov rax, cr3 (0F 20 D8)
+                kbody -> push_u8 15 -> push_u8 32 -> push_u8 216 -> kbody
+                true -> handled
+        line == "cpu.cr3_write"
+            yes ->
+                // mov cr3, rax (0F 22 D8)
+                kbody -> push_u8 15 -> push_u8 34 -> push_u8 216 -> kbody
+                true -> handled
+        line == "cpu.cr2_read"
+            yes ->
+                // mov rax, cr2 (0F 20 D0)
+                kbody -> push_u8 15 -> push_u8 32 -> push_u8 208 -> kbody
+                true -> handled
+        line == "cpu.cr4_read"
+            yes ->
+                // mov rax, cr4 (0F 20 E0)
+                kbody -> push_u8 15 -> push_u8 32 -> push_u8 224 -> kbody
+                true -> handled
+        line == "cpu.cr0_read"
+            yes ->
+                // mov rax, cr0 (0F 20 C0)
+                kbody -> push_u8 15 -> push_u8 32 -> push_u8 192 -> kbody
+                true -> handled
+        line == "cpu.cr0_write"
+            yes ->
+                // mov cr0, rax (0F 22 C0)
+                kbody -> push_u8 15 -> push_u8 34 -> push_u8 192 -> kbody
+                true -> handled
+        line == "cpu.cr4_write"
+            yes ->
+                // mov cr4, rax (0F 22 E0)
+                kbody -> push_u8 15 -> push_u8 34 -> push_u8 224 -> kbody
+                true -> handled
+        line == "cpu.int3"
+            yes ->
+                // int3 (CC)
+                kbody -> push_u8 204 -> kbody
+                true -> handled
+        line == "cpu.mfence"
+            yes ->
+                // mfence (0F AE F0)
+                kbody -> push_u8 15 -> push_u8 174 -> push_u8 240 -> kbody
+                true -> handled
+        line == "cpu.lfence"
+            yes ->
+                // lfence (0F AE E8)
+                kbody -> push_u8 15 -> push_u8 174 -> push_u8 232 -> kbody
+                true -> handled
+        line == "cpu.sfence"
+            yes ->
+                // sfence (0F AE F8)
+                kbody -> push_u8 15 -> push_u8 174 -> push_u8 248 -> kbody
+                true -> handled
+        line == "cpu.wbinvd"
+            yes ->
+                // wbinvd (0F 09)
+                kbody -> push_u8 15 -> push_u8 9 -> kbody
+                true -> handled
+        line == "cpu.swapgs"
+            yes ->
+                // swapgs (0F 01 F8)
+                kbody -> push_u8 15 -> push_u8 1 -> push_u8 248 -> kbody
+                true -> handled
+        line == "cpu.sysretq"
+            yes ->
+                // sysretq (48 0F 07)
+                kbody -> push_u8 72 -> push_u8 15 -> push_u8 7 -> kbody
+                true -> handled
+        line -> text.starts_with "cpu.rdmsr " -> is_rdmsr
+        is_rdmsr
+            yes ->
+                line -> text.replace "cpu.rdmsr " "" -> text.trim -> parse_uint -> msr_id
+                // mov ecx, imm32 (B9 imm32); rdmsr (0F 32)
+                kbody -> push_u8 185 -> push_u32 msr_id -> push_u8 15 -> push_u8 50 -> kbody
+                true -> handled
+        line -> text.starts_with "cpu.wrmsr " -> is_wrmsr
+        is_wrmsr
+            yes ->
+                line -> text.replace "cpu.wrmsr " "" -> text.trim -> parse_uint -> msr_id
+                // mov ecx, imm32 (B9 imm32); wrmsr (0F 30)
+                kbody -> push_u8 185 -> push_u32 msr_id -> push_u8 15 -> push_u8 48 -> kbody
+                true -> handled
+        line == "cpu.cpuid"
+            yes ->
+                // cpuid (0F A2)
+                kbody -> push_u8 15 -> push_u8 162 -> kbody
+                true -> handled
+        line == "idt.selftest"
+            yes ->
+                kbody -> emit_idt_selftest -> kbody
+                true -> handled
+        line == "pmm.selftest"
+            yes ->
+                kbody -> emit_pmm_selftest -> kbody
+                true -> handled
+        line == "paging.selftest"
+            yes ->
+                kbody -> emit_paging_selftest -> kbody
+                true -> handled
+        line == "sched.selftest"
+            yes ->
+                kbody -> emit_sched_selftest -> kbody
+                true -> handled
+        line == "kcap.selftest"
+            yes ->
+                kbody -> emit_kcap_selftest -> kbody
+                true -> handled
+        line -> text.starts_with "cpu.invlpg " -> is_inv
+        is_inv
+            yes ->
+                line -> text.replace "cpu.invlpg " "" -> text.trim -> parse_uint -> addr_v
+                kbody -> emit_cpu_invlpg addr_v -> kbody
+                true -> handled
+        line -> text.starts_with "port.in_u8 " -> is_in
+        is_in
+            yes ->
+                line -> text.replace "port.in_u8 " "" -> text.trim -> parse_uint -> port_v
+                kbody -> emit_port_in_u8 port_v -> kbody
+                true -> handled
+        line -> text.starts_with "port.in_u16 " -> is_in16
+        is_in16
+            yes ->
+                line -> text.replace "port.in_u16 " "" -> text.trim -> parse_uint -> port_v
+                kbody -> emit_port_in_u16 port_v -> kbody
+                true -> handled
+        line -> text.starts_with "port.in_u32 " -> is_in32
+        is_in32
+            yes ->
+                line -> text.replace "port.in_u32 " "" -> text.trim -> parse_uint -> port_v
+                kbody -> emit_port_in_u32 port_v -> kbody
+                true -> handled
+        line -> text.starts_with "port.out_u16 " -> is_out16
+        is_out16
+            yes ->
+                line -> text.replace "port.out_u16 " "" -> rest
+                rest -> text.trim -> rest_t
+                rest_t -> text.find " " -> sp_opt
+                sp_opt -> option.is_none -> no_sp
+                no_sp
+                    yes ->
+                        "port.out_u16 requires <port> <value>: " -> text.append line -> debug.fail
+                rest_t -> text.split " " -> parts
+                parts -> collections.at 0 | "" -> port_s
+                parts -> collections.at 1 | "" -> val_s
+                port_s -> parse_uint -> port_v
+                val_s -> text.trim -> parse_uint -> val_v
+                kbody -> emit_port_out_u16 port_v val_v -> kbody
+                true -> handled
+        line -> text.starts_with "port.out_u32 " -> is_out32
+        is_out32
+            yes ->
+                line -> text.replace "port.out_u32 " "" -> rest
+                rest -> text.trim -> rest_t
+                rest_t -> text.find " " -> sp_opt
+                sp_opt -> option.is_none -> no_sp
+                no_sp
+                    yes ->
+                        "port.out_u32 requires <port> <value>: " -> text.append line -> debug.fail
+                rest_t -> text.split " " -> parts
+                parts -> collections.at 0 | "" -> port_s
+                parts -> collections.at 1 | "" -> val_s
+                port_s -> parse_uint -> port_v
+                val_s -> text.trim -> parse_uint -> val_v
+                kbody -> emit_port_out_u32 port_v val_v -> kbody
+                true -> handled
+        line -> text.starts_with "port.out_u8 " -> is_out
+        is_out
+            yes ->
+                line -> text.replace "port.out_u8 " "" -> rest
+                rest -> text.trim -> rest_t
+                rest_t -> text.find " " -> sp_opt
+                sp_opt -> option.is_none -> no_sp
+                no_sp
+                    yes ->
+                        "port.out_u8 requires <port> <value>: " -> text.append line -> debug.fail
+                rest_t -> text.split " " -> parts
+                parts -> collections.at 0 | "" -> port_s
+                port_s -> parse_uint -> port_v
+                port_s -> text.append " " -> prefix
+                rest_t -> text.replace prefix "" -> val_s
+                val_s -> text.trim -> val_t
+                val_t -> text.starts_with "\"" -> is_str
+                is_str
+                    yes ->
+                        val_t -> parse_quoted -> sbytes
+                        sbytes -> collections.count -> sn
+                        0 -> set si
+                        loop sn
+                            sbytes -> collections.at si | 0 -> sb
+                            kbody -> emit_port_out_u8 port_v sb -> kbody
+                            si + 1 -> si
+                    no ->
+                        val_t -> parse_uint -> bv
+                        kbody -> emit_port_out_u8 port_v bv -> kbody
+                true -> handled
+        line -> text.starts_with "mmio.write_vga " -> is_vga
+        is_vga
+            yes ->
+                line -> text.replace "mmio.write_vga " "" -> rest
+                rest -> text.trim -> rest_t
+                rest_t -> text.split " " -> parts
+                parts -> collections.at 0 | "" -> addr_s
+                addr_s -> parse_uint -> addr_v
+                addr_s -> text.append " " -> prefix
+                rest_t -> text.replace prefix "" -> val_s
+                val_s -> parse_quoted -> vbytes
+                kbody -> emit_vga_str addr_v vbytes -> kbody
+                true -> handled
+        line -> text.starts_with "mmio.write_u8 " -> is_wu8
+        is_wu8
+            yes ->
+                line -> text.replace "mmio.write_u8 " "" -> rest
+                rest -> text.trim -> rest_t
+                rest_t -> text.split " " -> parts
+                parts -> collections.at 0 | "" -> addr_s
+                parts -> collections.at 1 | "" -> val_s
+                addr_s -> parse_uint -> addr_v
+                val_s -> parse_uint -> val_v
+                kbody -> emit_mmio_write_u8 addr_v val_v -> kbody
+                true -> handled
+        line -> text.starts_with "mmio.write_u32 " -> is_wu32
+        is_wu32
+            yes ->
+                line -> text.replace "mmio.write_u32 " "" -> rest
+                rest -> text.trim -> rest_t
+                rest_t -> text.split " " -> parts
+                parts -> collections.at 0 | "" -> addr_s
+                parts -> collections.at 1 | "" -> val_s
+                addr_s -> parse_uint -> addr_v
+                val_s -> parse_uint -> val_v
+                kbody -> emit_mmio_write_u32 addr_v val_v -> kbody
+                true -> handled
+        line -> text.starts_with "mmio.read_u8 " -> is_ru8
+        is_ru8
+            yes ->
+                line -> text.replace "mmio.read_u8 " "" -> text.trim -> parse_uint -> addr_v
+                kbody -> emit_mmio_read_u8 addr_v -> kbody
+                true -> handled
+        line == "cpu.iretq"
+            yes ->
+                // iretq (48 CF)
+                kbody -> push_u8 72 -> push_u8 207 -> kbody
+                true -> handled
+        line == "cpu.rdmsr_reg"
+            yes ->
+                // rdmsr (0F 32) using dynamic ecx -> edx:eax
+                kbody -> push_u8 15 -> push_u8 50 -> kbody
+                true -> handled
+        line == "cpu.wrmsr_reg"
+            yes ->
+                // wrmsr (0F 30) using dynamic ecx, edx:eax
+                kbody -> push_u8 15 -> push_u8 48 -> kbody
+                true -> handled
+        line -> text.starts_with "cpu.lgdt_reg " -> is_lgdt_r
+        is_lgdt_r
+            yes ->
+                line -> text.replace "cpu.lgdt_reg " "" -> rname
+                kbody -> emit_cpu_dt_reg 2 rname -> kbody
+                true -> handled
+        line -> text.starts_with "cpu.lidt_reg " -> is_lidt_r
+        is_lidt_r
+            yes ->
+                line -> text.replace "cpu.lidt_reg " "" -> rname
+                kbody -> emit_cpu_dt_reg 3 rname -> kbody
+                true -> handled
+        line -> text.starts_with "cpu.sgdt_reg " -> is_sgdt_r
+        is_sgdt_r
+            yes ->
+                line -> text.replace "cpu.sgdt_reg " "" -> rname
+                kbody -> emit_cpu_dt_reg 0 rname -> kbody
+                true -> handled
+        line -> text.starts_with "cpu.sidt_reg " -> is_sidt_r
+        is_sidt_r
+            yes ->
+                line -> text.replace "cpu.sidt_reg " "" -> rname
+                kbody -> emit_cpu_dt_reg 1 rname -> kbody
+                true -> handled
+        line -> text.starts_with "cpu.invlpg_reg " -> is_inv_r
+        is_inv_r
+            yes ->
+                line -> text.replace "cpu.invlpg_reg " "" -> rname
+                kbody -> emit_cpu_dt_reg 7 rname -> kbody
+                true -> handled
+        line -> text.starts_with "cpu.iretq_frame " -> is_iqf
+        is_iqf
+            yes ->
+                line -> text.replace "cpu.iretq_frame " "" -> text.trim -> rest_t
+                rest_t -> text.split " " -> parts
+                parts -> collections.count -> pcnt
+                pcnt != 5
+                    yes ->
+                        "cpu.iretq_frame requires <rip> <cs> <rflags> <rsp> <ss>" -> debug.fail
+                parts -> collections.at 0 | "" -> parse_uint -> f_rip
+                parts -> collections.at 1 | "" -> parse_uint -> f_cs
+                parts -> collections.at 2 | "" -> parse_uint -> f_rfl
+                parts -> collections.at 3 | "" -> parse_uint -> f_rsp
+                parts -> collections.at 4 | "" -> parse_uint -> f_ss
+                kbody -> emit_cpu_iretq_frame f_rip f_cs f_rfl f_rsp f_ss -> kbody
+                true -> handled
+        line -> text.starts_with "ptr.add_checked " -> is_pac
+        is_pac
+            yes ->
+                line -> text.replace "ptr.add_checked " "" -> text.trim -> rest_t
+                rest_t -> text.split " " -> parts
+                parts -> collections.count -> pcnt
+                pcnt != 4
+                    yes ->
+                        "ptr.add_checked requires <base> <index> <stride> <limit_bytes>" -> debug.fail
+                parts -> collections.at 0 | "" -> parse_uint -> p_base
+                parts -> collections.at 1 | "" -> parse_uint -> p_idx
+                parts -> collections.at 2 | "" -> parse_uint -> p_stride
+                parts -> collections.at 3 | "" -> parse_uint -> p_lim
+                kbody -> emit_ptr_add_checked p_base p_idx p_stride p_lim -> kbody
+                true -> handled
+        line -> text.starts_with "cpu.lgdt " -> is_lgdt
+        is_lgdt
+            yes ->
+                line -> text.replace "cpu.lgdt " "" -> text.trim -> parse_uint -> addr_v
+                kbody -> emit_cpu_lgdt addr_v -> kbody
+                true -> handled
+        line -> text.starts_with "cpu.lidt " -> is_lidt
+        is_lidt
+            yes ->
+                line -> text.replace "cpu.lidt " "" -> text.trim -> parse_uint -> addr_v
+                kbody -> emit_cpu_lidt addr_v -> kbody
+                true -> handled
+        line -> text.starts_with "cpu.sgdt " -> is_sgdt
+        is_sgdt
+            yes ->
+                line -> text.replace "cpu.sgdt " "" -> text.trim -> parse_uint -> addr_v
+                kbody -> emit_cpu_sgdt addr_v -> kbody
+                true -> handled
+        line -> text.starts_with "cpu.sidt " -> is_sidt
+        is_sidt
+            yes ->
+                line -> text.replace "cpu.sidt " "" -> text.trim -> parse_uint -> addr_v
+                kbody -> emit_cpu_sidt addr_v -> kbody
+                true -> handled
+        line -> text.starts_with "mmio.write_u16 " -> is_wu16
+        is_wu16
+            yes ->
+                line -> text.replace "mmio.write_u16 " "" -> rest
+                rest -> text.trim -> rest_t
+                rest_t -> text.split " " -> parts
+                parts -> collections.at 0 | "" -> addr_s
+                parts -> collections.at 1 | "" -> val_s
+                addr_s -> parse_uint -> addr_v
+                val_s -> parse_uint -> val_v
+                kbody -> emit_mmio_write_u16 addr_v val_v -> kbody
+                true -> handled
+        line -> text.starts_with "mmio.write_u64 " -> is_wu64
+        is_wu64
+            yes ->
+                line -> text.replace "mmio.write_u64 " "" -> rest
+                rest -> text.trim -> rest_t
+                rest_t -> text.split " " -> parts
+                parts -> collections.at 0 | "" -> addr_s
+                parts -> collections.at 1 | "" -> val_s
+                addr_s -> parse_uint -> addr_v
+                val_s -> parse_uint -> val_v
+                kbody -> emit_mmio_write_u64 addr_v val_v -> kbody
+                true -> handled
+        line -> text.starts_with "mmio.read_u16 " -> is_ru16
+        is_ru16
+            yes ->
+                line -> text.replace "mmio.read_u16 " "" -> text.trim -> parse_uint -> addr_v
+                kbody -> emit_mmio_read_u16 addr_v -> kbody
+                true -> handled
+        line -> text.starts_with "mmio.read_u64 " -> is_ru64
+        is_ru64
+            yes ->
+                line -> text.replace "mmio.read_u64 " "" -> text.trim -> parse_uint -> addr_v
+                kbody -> emit_mmio_read_u64 addr_v -> kbody
+                true -> handled
+        line -> text.starts_with "mmio.read_u32 " -> is_ru32
+        is_ru32
+            yes ->
+                line -> text.replace "mmio.read_u32 " "" -> text.trim -> parse_uint -> addr_v
+                kbody -> emit_mmio_read_u32 addr_v -> kbody
+                true -> handled
+        handled == false
+            yes ->
+                "unsupported @kernel directive: " -> text.append line -> debug.fail
+        i + 1 -> i
+    in_packed
+        yes ->
+            "unclosed @packed struct: " -> text.append cur_st_name -> debug.fail
+    saw_nostd == false -> end_nostd_miss
+    saw_kernel == false -> end_kern_miss
+    end_nostd_miss or end_kern_miss
+        yes ->
+            "freestanding kernel missing @no_std or @kernel header" -> debug.fail
+    kbody -> back
+
+@main
+    sys.args -> args
+    args -> collections.count -> argc
+    argc < 2
+        yes ->
+            "usage: flow_freestanding <kernel.flow> <out> [--flat|--uefi]" -> debug.fail
+    argc > 3
+        yes ->
+            "usage: flow_freestanding <kernel.flow> <out> [--flat|--uefi]" -> debug.fail
+    false -> set flat_mode
+    false -> set uefi_mode
+    argc == 3
+        yes ->
+            args -> collections.at 2 | "" -> flag
+            flag == "--flat"
+                yes ->
+                    true -> flat_mode
+                no ->
+                    flag == "--uefi"
+                        yes ->
+                            true -> uefi_mode
+                        no ->
+                            "usage: flow_freestanding <kernel.flow> <out> [--flat|--uefi]" -> debug.fail
+    args -> collections.at 0 | "" -> in_path
+    args -> collections.at 1 | "" -> out_path
+    in_path -> fs.read -> rres
+    rres -> result.is_ok -> rok
+    rok == false
+        yes ->
+            "failed to read kernel source: " -> text.append in_path -> debug.fail
+    rres -> result.unwrap -> src
+    src -> compile_kernel_body -> kbody
+    flat_mode
+        yes ->
+            kbody -> build_multiboot2_segment -> img
+            "flat binary" -> label
+        no ->
+            uefi_mode
+                yes ->
+                    kbody -> build_uefi_pe32plus -> img
+                    "UEFI PE32+" -> label
+                no ->
+                    kbody -> build_multiboot2_elf64 -> img
+                    "Multiboot2 ELF64" -> label
+    img -> fs.write_bytes out_path -> wres
+    wres -> result.is_ok -> wok
+    wok == false
+        yes ->
+            "failed to write kernel output: " -> text.append out_path -> debug.fail
+    img -> collections.count -> elen
+    elen -> convert.to_str -> elen_s
+    "built freestanding " -> text.append label -> text.append " " -> text.append out_path -> text.append " (" -> text.append elen_s -> text.append " bytes)" -> io.show

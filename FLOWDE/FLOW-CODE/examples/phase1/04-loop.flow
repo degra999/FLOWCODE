@@ -1,0 +1,7 @@
+use io
+
+@main
+    0 -> set count
+    loop count < 3
+        count + 1 -> count
+        count -> io.show

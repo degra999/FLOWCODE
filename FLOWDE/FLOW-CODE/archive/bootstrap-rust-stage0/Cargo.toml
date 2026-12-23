@@ -1,0 +1,154 @@
+[package]
+name = "flowcode"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[[bench]]
+name = "baseline"
+harness = false
+
+[[bench]]
+name = "native_layout"
+harness = false
+
+[[bench]]
+name = "phase1_app"
+harness = false
+
+[[bench]]
+name = "math_stdlib"
+harness = false
+
+[[bench]]
+name = "char_stdlib"
+harness = false
+
+[[bench]]
+name = "integer_overflow"
+harness = false
+
+[[bench]]
+name = "text_stdlib"
+harness = false
+
+[[bench]]
+name = "collections_list"
+harness = false
+
+[[bench]]
+name = "collections_map"
+harness = false
+
+[[bench]]
+name = "collections_queue"
+harness = false
+
+[[bench]]
+name = "collections_priority_queue"
+harness = false
+
+[[bench]]
+name = "collections_iterators"
+harness = false
+
+[[bench]]
+name = "collections_reductions"
+harness = false
+
+[[bench]]
+name = "collections_min_max"
+harness = false
+
+[[bench]]
+name = "collections_search"
+harness = false
+
+[[bench]]
+name = "collections_any_all"
+harness = false
+
+[[bench]]
+name = "collections_filter"
+harness = false
+
+[[bench]]
+name = "collections_map_list"
+harness = false
+
+[[bench]]
+name = "collections_flatten"
+harness = false
+
+[[bench]]
+name = "collections_filter_map"
+harness = false
+
+[[bench]]
+name = "collections_for_each"
+harness = false
+
+[[bench]]
+name = "collections_fold"
+harness = false
+
+[[bench]]
+name = "collections_concat"
+harness = false
+
+[[bench]]
+name = "io_write"
+harness = false
+
+[[bench]]
+name = "io_stderr"
+harness = false
+
+[[bench]]
+name = "debug_assert"
+harness = false
+
+[[bench]]
+name = "debug_print"
+harness = false
+
+[[bench]]
+name = "debug_fail"
+harness = false
+
+[[bench]]
+name = "debug_markers"
+harness = false
+
+[[bench]]
+name = "sys_target_os"
+harness = false
+
+[[bench]]
+name = "debug_format"
+harness = false
+
+[[bench]]
+name = "human_display"
+harness = false
+
+[[bench]]
+name = "struct_ordering"
+harness = false
+
+[[bench]]
+name = "collections_slices"
+harness = false
+
+[[bench]]
+name = "numeric_conversions"
+harness = false
+
+[[bench]]
+name = "vm_vs_interp"
+harness = false
+
+[[bench]]
+name = "native_x64"
+harness = false

@@ -1,0 +1,52 @@
+use collections
+use io
+use math
+use option
+use result
+
+@double n:int
+    n * 2 -> back
+
+@find_optional n:int
+    [n] -> collections.find n -> back
+
+@clamp n:int
+    n -> math.clamp 0 10 -> back
+
+@error_message error:#RangeError
+    error.message -> back
+
+@find_or_second values:list<int>
+    values -> collections.find 1 | propagate
+    values -> collections.find 2 -> back
+
+@clamp_or_return n:int
+    n == 11
+        yes ->
+            n -> math.clamp 5 0 | propagate
+    n -> math.clamp 0 10 | propagate
+    n -> math.clamp 0 10 -> back
+
+@main
+    [1] -> collections.find 9 -> option.unwrap_or_default_int -> io.show
+    [true] -> collections.find false -> option.unwrap_or_default_bool -> io.show
+    1.5 -> math.clamp 2.0 0.0 -> result.unwrap_or_default_float -> io.show
+    [1] -> collections.find 1 -> option.is_some -> io.show
+    [1] -> collections.find 9 -> option.is_none -> io.show
+    1 -> math.clamp 0 2 -> result.is_ok -> io.show
+    1 -> math.clamp 2 0 -> result.is_err -> io.show
+    [2] -> collections.find 2 | map call double | 0 -> io.show
+    [2] -> collections.find 2 | and_then call find_optional | 0 -> io.show
+    5 -> math.clamp 0 10 | map call double | 0 -> io.show
+    5 -> math.clamp 0 10 | and_then call clamp | 0 -> io.show
+    10 -> math.clamp 5 0 | map_err call error_message | fail problem
+        problem -> io.show
+        0 -> back
+    1 -> math.clamp 0 2 -> result.to_option | 0 -> io.show
+    [1] -> collections.find 9 -> option.ok_or "missing" | fail problem
+        problem -> io.show
+        0 -> back
+    [1, 2] -> find_or_second -> option.unwrap -> io.show
+    [9] -> find_or_second -> option.is_none -> io.show
+    5 -> clamp_or_return -> result.unwrap -> io.show
+    11 -> clamp_or_return -> result.is_err -> io.show

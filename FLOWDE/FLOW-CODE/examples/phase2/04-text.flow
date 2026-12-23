@@ -1,0 +1,31 @@
+use collections
+use convert
+use io
+use text
+@main
+    "  FlowCode é🙂  " -> text.trim -> trimmed
+    trimmed -> text.append "!" -> appended
+    appended -> text.upper -> io.show
+    "FlowCode" -> text.contains "Code" -> io.show
+    "FlowCode" -> text.starts_with "Flow" -> io.show
+    "FlowCode" -> text.ends_with "Code" -> io.show
+    "aé🙂é" -> text.find "🙂" | 0 -> byte_index
+    byte_index -> io.show
+    "hé🙂" -> text.insert 1 "!" | "" -> inserted
+    inserted -> io.show
+    inserted -> text.remove 1 | "" -> removed
+    removed -> io.show
+    "hé🙂" -> text.last | "" -> last
+    last -> io.show
+    "hé🙂" -> text.remove_last -> shortened
+    shortened -> io.show
+    shortened -> text.byte_length -> io.show
+    shortened -> text.bytes -> io.show
+    shortened -> collections.count -> io.show
+    shortened -> text.is_empty -> io.show
+    shortened -> text.clear -> io.show
+    "banana" -> text.replace "na" "!" -> io.show
+    " a,b " -> text.trim -> text.split "," -> pieces
+    pieces -> text.join "|" -> io.show
+    "Flow" -> text.lower -> io.show
+    "42" -> convert.to_int | 0 -> io.show

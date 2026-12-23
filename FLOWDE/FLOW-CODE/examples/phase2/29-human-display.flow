@@ -1,0 +1,8 @@
+use io
+#Profile
+    name:string
+    scores:list<int>
+@main
+    Profile "Mira" [90, 95] -> profile
+    profile -> io.show
+    [profile] -> io.show

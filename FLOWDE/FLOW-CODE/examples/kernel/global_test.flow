@@ -1,0 +1,31 @@
+@no_std
+@kernel
+
+// These fixed-address bindings are valid only in the kernel's identity-mapped RAM.
+@global word_a u32 0x180000
+@global word_b u32 0x180004
+@global byte_a u8 0x180008
+@global half_a u16 0x18000c
+@global qword_a u64 0x180010
+@global qword_b u64 0x180018
+
+global.store word_a 0x12345678
+global.assert word_a 0x12345678
+global.load word_a
+global.store word_b
+global.assert word_b 0x12345678
+
+// Narrow stores keep the low bits of the value.
+global.store byte_a 0x1ff
+global.assert byte_a 0xff
+
+global.store half_a 0x12345
+global.assert half_a 0x2345
+
+global.store qword_a 0x12345678
+global.load qword_a
+global.store qword_b
+global.assert qword_b 0x12345678
+
+port.out_u8 0x3f8 "GLOBALS_OK\n"
+cpu.hlt

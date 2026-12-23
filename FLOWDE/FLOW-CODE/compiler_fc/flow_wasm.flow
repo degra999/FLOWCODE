@@ -1,0 +1,1915 @@
+// FlowCode Self-Hosted WebAssembly (WASM v1) Backend — Phase 6
+// Compiles FlowCode source directly into a valid browser/Node WebAssembly v1 binary
+// (magic \x00asm, version 1) with zero dependency on archive/bootstrap-rust-stage0/.
+//
+// Host ABI imports ("env"):
+//   - env.print_i64(i64) -> ()                 (func index 0)
+//   - env.print_str(i32 ptr, i32 len) -> ()    (func index 1)
+//   - env.unsupported_cap(i32, i32) -> i32     (func index 2, returns -101)
+//   - env.print_f64(i64 bits) -> ()            (func index 3, reuses type 0)
+//
+// Exports:
+//   - "memory": linear memory (1 page = 64 KiB, data strings start at offset 16)
+//   - "main": () -> i64 (0 on success, -101 on unsupported capability)
+//
+// Usage:
+//   flow_wasm <in.flow> <out.wasm>
+
+use io
+use fs
+use text
+use collections
+use convert
+use sys
+use result
+use option
+use debug
+
+@empty_bytes
+    [] -> out
+    out -> back
+
+@empty_strs
+    [] -> out
+    out -> back
+
+@empty_int_map
+    collections.map_new -> collections.put "" 0 -> collections.clear -> out
+    out -> back
+
+@empty_str_map
+    collections.map_new -> collections.put "" "" -> collections.clear -> out
+    out -> back
+
+@push_u8 buf:list<int> v:int
+    v % 256 -> b
+    b < 0
+        yes ->
+            b + 256 -> b
+    buf -> collections.add b -> out
+    out -> back
+
+@push_bytes dst:list<int> src:list<int>
+    dst -> set out
+    src -> loop b
+        out -> collections.add b -> out
+    out -> back
+
+@push_uleb dst:list<int> val0:int
+    dst -> set out
+    val0 -> set v
+    v < 0
+        yes ->
+            "negative uleb128 value" -> debug.fail
+    loop true
+        v % 128 -> b
+        v / 128 -> v
+        v != 0
+            yes ->
+                b + 128 -> b
+                out -> collections.add b -> out
+            no ->
+                out -> collections.add b -> out
+                stop
+    out -> back
+
+@push_sleb dst:list<int> val0:int
+    dst -> set out
+    val0 -> set v
+    loop true
+        v % 128 -> b
+        b < 0
+            yes ->
+                b + 128 -> b
+        v - b -> v1
+        v1 / 128 -> v
+        b >= 64 -> hi
+        v == 0
+            yes ->
+                hi == false
+                    yes ->
+                        out -> collections.add b -> out
+                        stop
+        v == -1
+            yes ->
+                hi
+                    yes ->
+                        out -> collections.add b -> out
+                        stop
+        b + 128 -> b2
+        out -> collections.add b2 -> out
+    out -> back
+
+@push_str_vec dst:list<int> s:string
+    dst -> set out
+    s -> text.bytes -> bs
+    bs -> collections.count -> blen
+    out -> push_uleb blen -> out
+    out -> push_bytes bs -> out
+    out -> back
+
+@wrap_section id:int payload:list<int>
+    empty_bytes -> sec
+    sec -> push_u8 id -> sec
+    payload -> collections.count -> plen
+    sec -> push_uleb plen -> sec
+    sec -> push_bytes payload -> sec
+    sec -> back
+
+@count_indent raw_line:string line_no:int
+    raw_line -> text.bytes -> bs
+    0 -> set sp
+    bs -> loop b
+        b == 9
+            yes ->
+                line_no -> convert.to_str -> lns
+                "tabs not allowed at line " -> text.append lns -> debug.fail
+        b == 32
+            yes ->
+                sp + 1 -> sp
+            no ->
+                stop
+    sp % 4 -> rem
+    rem != 0
+        yes ->
+            line_no -> convert.to_str -> lns
+            "indentation must be multiple of 4 at line " -> text.append lns -> debug.fail
+    sp / 4 -> back
+
+@is_quoted_lit s:string
+    s -> text.trim -> t
+    t -> text.byte_length -> n
+    n < 2
+        yes ->
+            false -> back
+    t -> text.starts_with "\"" -> q1
+    t -> text.ends_with "\"" -> q2
+    q1 and q2 -> both
+    both -> back
+
+@unquote_str s:string
+    s -> text.trim -> t
+    t -> text.byte_length -> n
+    n < 2
+        yes ->
+            t -> back
+    t -> text.remove 0 | "" -> t1
+    t1 -> text.byte_length -> n1
+    n1 - 1 -> last
+    t1 -> text.remove last | "" -> raw
+    raw -> text.replace "\\n" "\n" -> r1
+    r1 -> text.replace "\\t" "\t" -> r2
+    r2 -> text.replace "\\\"" "\"" -> r3
+    r3 -> text.replace "\\\\" "\\" -> out
+    out -> back
+
+@is_int_lit s:string
+    s -> text.trim -> t
+    t -> convert.to_int -> result.is_ok -> ok
+    ok -> back
+
+@is_cap_denied_call tok:string
+    tok -> text.starts_with "fs." -> c1
+    tok -> text.starts_with "proc." -> c2
+    tok -> text.starts_with "net." -> c3
+    tok -> text.starts_with "env." -> c4
+    tok -> text.starts_with "sys." -> c5
+    tok -> text.starts_with "ui." -> c6
+    tok -> text.starts_with "crypto." -> c7
+    c1 or c2 -> a
+    c3 or c4 -> b
+    c5 or c6 -> c
+    a or b -> ab
+    ab or c -> abc
+    abc or c7 -> res
+    res -> back
+
+
+// --- Wave 36 Phase 6 helpers: wasm_obj.*, wasm_map.*, wasm_gc.* ---
+
+@wm_arg_i64 body:list<int> is_lit:bool val_or_slot:int
+    is_lit
+        yes ->
+            body -> push_u8 66 -> push_sleb val_or_slot -> back
+        no ->
+            body -> push_u8 32 -> push_uleb val_or_slot -> back
+
+@wm_hdr_chk body:list<int> g_idx:int
+    // trap if g_idx < 32768 || g_idx > 65504
+    body -> push_u8 35 -> push_uleb g_idx -> push_u8 65 -> push_sleb 32768 -> push_u8 73 -> push_u8 35 -> push_uleb g_idx -> push_u8 65 -> push_sleb 65504 -> push_u8 75 -> push_u8 114 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> back
+
+@wm_bump_imm body:list<int> dst_g:int nbytes:int
+    // dst_g = heap_ptr; heap_ptr += nbytes; trap if > 65536
+    body -> push_u8 35 -> push_uleb 0 -> push_u8 36 -> push_uleb dst_g -> body
+    body -> push_u8 35 -> push_uleb 0 -> push_u8 65 -> push_sleb nbytes -> push_u8 106 -> push_u8 36 -> push_uleb 0 -> body
+    body -> push_u8 35 -> push_uleb 0 -> push_u8 65 -> push_sleb 65536 -> push_u8 75 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+    body -> back
+
+@wm_bump_g body:list<int> dst_g:int bytes_g:int
+    // dst_g = heap_ptr; heap_ptr += (i32)bytes_g; trap if > 65536
+    body -> push_u8 35 -> push_uleb 0 -> push_u8 36 -> push_uleb dst_g -> body
+    body -> push_u8 35 -> push_uleb 0 -> push_u8 35 -> push_uleb bytes_g -> push_u8 106 -> push_u8 36 -> push_uleb 0 -> body
+    body -> push_u8 35 -> push_uleb 0 -> push_u8 65 -> push_sleb 65536 -> push_u8 75 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+    body -> back
+
+@wm_emit_obj_new body:list<int>
+    // Expects g3 = tag, g4 = nfields; yields (i64)obj_ptr
+    // trap if nfields < 0 || nfields > 1024
+    body -> push_u8 35 -> push_uleb 4 -> push_u8 66 -> push_sleb 0 -> push_u8 83 -> push_u8 35 -> push_uleb 4 -> push_u8 66 -> push_sleb 1024 -> push_u8 85 -> push_u8 114 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+    // nbytes in g10 = (2 + (i32)g4) * 8
+    body -> push_u8 65 -> push_sleb 2 -> push_u8 35 -> push_uleb 4 -> push_u8 167 -> push_u8 106 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 36 -> push_uleb 10 -> body
+    body -> wm_bump_g 1 10 -> body
+    // header: obj[0]=tag (g3), obj[8]=nfields (g4)
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 3 -> push_u8 55 -> push_uleb 3 -> push_uleb 0 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 4 -> push_u8 55 -> push_uleb 3 -> push_uleb 8 -> body
+    // zero fields g5 = 0..g4-1
+    body -> push_u8 66 -> push_sleb 0 -> push_u8 36 -> push_uleb 5 -> body
+    body -> push_u8 2 -> push_u8 64 -> push_u8 3 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 35 -> push_uleb 4 -> push_u8 89 -> push_u8 13 -> push_uleb 1 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 5 -> push_u8 167 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> push_u8 66 -> push_sleb 0 -> push_u8 55 -> push_uleb 3 -> push_uleb 16 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 66 -> push_sleb 1 -> push_u8 124 -> push_u8 36 -> push_uleb 5 -> push_u8 12 -> push_uleb 0 -> body
+    body -> push_u8 11 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 173 -> body
+    body -> back
+
+@wm_emit_obj_tag body:list<int>
+    // Expects g1 = obj_ptr; yields tag
+    body -> wm_hdr_chk 1 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> body
+    body -> back
+
+@wm_emit_obj_get body:list<int>
+    // Expects g1 = obj_ptr, g3 = idx; yields field[idx]
+    body -> wm_hdr_chk 1 -> body
+    body -> push_u8 35 -> push_uleb 3 -> push_u8 66 -> push_sleb 0 -> push_u8 83 -> push_u8 35 -> push_uleb 3 -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 89 -> push_u8 114 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 3 -> push_u8 167 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> push_u8 41 -> push_uleb 3 -> push_uleb 16 -> body
+    body -> back
+
+@wm_emit_obj_set body:list<int>
+    // Expects g1 = obj_ptr, g3 = idx, g4 = val; yields val
+    body -> wm_hdr_chk 1 -> body
+    body -> push_u8 35 -> push_uleb 3 -> push_u8 66 -> push_sleb 0 -> push_u8 83 -> push_u8 35 -> push_uleb 3 -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 89 -> push_u8 114 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 3 -> push_u8 167 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> push_u8 35 -> push_uleb 4 -> push_u8 55 -> push_uleb 3 -> push_uleb 16 -> body
+    body -> push_u8 35 -> push_uleb 4 -> body
+    body -> back
+
+@wm_emit_obj_eq body:list<int>
+    // Expects g1 = obj_a, g2 = obj_b; yields 1 or 0
+    body -> wm_hdr_chk 1 -> body
+    body -> wm_hdr_chk 2 -> body
+    // g4 = 1
+    body -> push_u8 66 -> push_sleb 1 -> push_u8 36 -> push_uleb 4 -> body
+    // compare tag and nfields
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> push_u8 35 -> push_uleb 2 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> push_u8 82 -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 35 -> push_uleb 2 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 82 -> push_u8 114 -> body
+    body -> push_u8 4 -> push_u8 64 -> push_u8 66 -> push_sleb 0 -> push_u8 36 -> push_uleb 4 -> push_u8 5 -> body
+    // else loop g5 = 0..nfields-1
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 36 -> push_uleb 3 -> body
+    body -> push_u8 66 -> push_sleb 0 -> push_u8 36 -> push_uleb 5 -> body
+    body -> push_u8 2 -> push_u8 64 -> push_u8 3 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 35 -> push_uleb 3 -> push_u8 89 -> push_u8 13 -> push_uleb 1 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 5 -> push_u8 167 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> push_u8 41 -> push_uleb 3 -> push_uleb 16 -> body
+    body -> push_u8 35 -> push_uleb 2 -> push_u8 35 -> push_uleb 5 -> push_u8 167 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> push_u8 41 -> push_uleb 3 -> push_uleb 16 -> body
+    body -> push_u8 82 -> push_u8 4 -> push_u8 64 -> push_u8 66 -> push_sleb 0 -> push_u8 36 -> push_uleb 4 -> push_u8 12 -> push_uleb 2 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 66 -> push_sleb 1 -> push_u8 124 -> push_u8 36 -> push_uleb 5 -> push_u8 12 -> push_uleb 0 -> body
+    body -> push_u8 11 -> push_u8 11 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 4 -> body
+    body -> back
+
+@wm_emit_map_new body:list<int>
+    // Expects g3 = init_cap; yields (i64)hdr
+    body -> push_u8 35 -> push_uleb 3 -> push_u8 66 -> push_sleb 0 -> push_u8 83 -> push_u8 35 -> push_uleb 3 -> push_u8 66 -> push_sleb 512 -> push_u8 85 -> push_u8 114 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 3 -> push_u8 66 -> push_sleb 4 -> push_u8 83 -> push_u8 4 -> push_u8 64 -> push_u8 66 -> push_sleb 4 -> push_u8 36 -> push_uleb 3 -> push_u8 11 -> body
+    body -> wm_bump_imm 1 24 -> body
+    body -> push_u8 35 -> push_uleb 3 -> push_u8 167 -> push_u8 65 -> push_sleb 24 -> push_u8 108 -> push_u8 36 -> push_uleb 10 -> body
+    body -> wm_bump_g 2 10 -> body
+    // zero entry state words g5 = 0..g3-1
+    body -> push_u8 66 -> push_sleb 0 -> push_u8 36 -> push_uleb 5 -> body
+    body -> push_u8 2 -> push_u8 64 -> push_u8 3 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 35 -> push_uleb 3 -> push_u8 89 -> push_u8 13 -> push_uleb 1 -> body
+    body -> push_u8 35 -> push_uleb 2 -> push_u8 35 -> push_uleb 5 -> push_u8 167 -> push_u8 65 -> push_sleb 24 -> push_u8 108 -> push_u8 106 -> push_u8 66 -> push_sleb 0 -> push_u8 55 -> push_uleb 3 -> push_uleb 0 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 66 -> push_sleb 1 -> push_u8 124 -> push_u8 36 -> push_uleb 5 -> push_u8 12 -> push_uleb 0 -> body
+    body -> push_u8 11 -> push_u8 11 -> body
+    // header: len=0, cap=g3, entries=(i64)g2
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 66 -> push_sleb 0 -> push_u8 55 -> push_uleb 3 -> push_uleb 0 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 3 -> push_u8 55 -> push_uleb 3 -> push_uleb 8 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 2 -> push_u8 173 -> push_u8 55 -> push_uleb 3 -> push_uleb 16 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 173 -> body
+    body -> back
+
+@wm_emit_map_has body:list<int>
+    // Expects g1 = map, g3 = key; yields 1 or 0
+    body -> wm_hdr_chk 1 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 16 -> push_u8 167 -> push_u8 36 -> push_uleb 2 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 36 -> push_uleb 4 -> body
+    body -> push_u8 66 -> push_sleb 0 -> push_u8 36 -> push_uleb 11 -> body
+    body -> push_u8 66 -> push_sleb 0 -> push_u8 36 -> push_uleb 5 -> body
+    body -> push_u8 2 -> push_u8 64 -> push_u8 3 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 35 -> push_uleb 4 -> push_u8 89 -> push_u8 13 -> push_uleb 1 -> body
+    body -> push_u8 35 -> push_uleb 2 -> push_u8 35 -> push_uleb 5 -> push_u8 167 -> push_u8 65 -> push_sleb 24 -> push_u8 108 -> push_u8 106 -> push_u8 36 -> push_uleb 10 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> push_u8 66 -> push_sleb 1 -> push_u8 81 -> push_u8 4 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 35 -> push_uleb 3 -> push_u8 81 -> push_u8 4 -> push_u8 64 -> body
+    body -> push_u8 66 -> push_sleb 1 -> push_u8 36 -> push_uleb 11 -> push_u8 12 -> push_uleb 3 -> push_u8 11 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 66 -> push_sleb 1 -> push_u8 124 -> push_u8 36 -> push_uleb 5 -> push_u8 12 -> push_uleb 0 -> body
+    body -> push_u8 11 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 11 -> body
+    body -> back
+
+@wm_emit_map_get body:list<int>
+    // Expects g1 = map, g3 = key; yields val or traps if missing
+    body -> wm_hdr_chk 1 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 16 -> push_u8 167 -> push_u8 36 -> push_uleb 2 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 36 -> push_uleb 4 -> body
+    body -> push_u8 66 -> push_sleb 0 -> push_u8 36 -> push_uleb 5 -> body
+    // block (result i64)
+    body -> push_u8 2 -> push_u8 126 -> push_u8 3 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 35 -> push_uleb 4 -> push_u8 89 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 2 -> push_u8 35 -> push_uleb 5 -> push_u8 167 -> push_u8 65 -> push_sleb 24 -> push_u8 108 -> push_u8 106 -> push_u8 36 -> push_uleb 10 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> push_u8 66 -> push_sleb 1 -> push_u8 81 -> push_u8 4 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 35 -> push_uleb 3 -> push_u8 81 -> push_u8 4 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 41 -> push_uleb 3 -> push_uleb 16 -> push_u8 12 -> push_uleb 3 -> push_u8 11 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 66 -> push_sleb 1 -> push_u8 124 -> push_u8 36 -> push_uleb 5 -> push_u8 12 -> push_uleb 0 -> body
+    body -> push_u8 11 -> push_u8 0 -> push_u8 11 -> body
+    body -> back
+
+@wm_emit_map_del body:list<int>
+    // Expects g1 = map, g3 = key; yields 1 if deleted else 0
+    body -> wm_hdr_chk 1 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 16 -> push_u8 167 -> push_u8 36 -> push_uleb 2 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 36 -> push_uleb 4 -> body
+    body -> push_u8 66 -> push_sleb 0 -> push_u8 36 -> push_uleb 11 -> body
+    body -> push_u8 66 -> push_sleb 0 -> push_u8 36 -> push_uleb 5 -> body
+    body -> push_u8 2 -> push_u8 64 -> push_u8 3 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 35 -> push_uleb 4 -> push_u8 89 -> push_u8 13 -> push_uleb 1 -> body
+    body -> push_u8 35 -> push_uleb 2 -> push_u8 35 -> push_uleb 5 -> push_u8 167 -> push_u8 65 -> push_sleb 24 -> push_u8 108 -> push_u8 106 -> push_u8 36 -> push_uleb 10 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> push_u8 66 -> push_sleb 1 -> push_u8 81 -> push_u8 4 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 35 -> push_uleb 3 -> push_u8 81 -> push_u8 4 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 66 -> push_sleb 0 -> push_u8 55 -> push_uleb 3 -> push_uleb 0 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> push_u8 66 -> push_sleb 1 -> push_u8 125 -> push_u8 55 -> push_uleb 3 -> push_uleb 0 -> body
+    body -> push_u8 66 -> push_sleb 1 -> push_u8 36 -> push_uleb 11 -> push_u8 12 -> push_uleb 3 -> push_u8 11 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 66 -> push_sleb 1 -> push_u8 124 -> push_u8 36 -> push_uleb 5 -> push_u8 12 -> push_uleb 0 -> body
+    body -> push_u8 11 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 11 -> body
+    body -> back
+
+@wm_emit_map_set body:list<int>
+    // Expects g1 = map, g3 = key, g4 = val; yields val
+    body -> wm_hdr_chk 1 -> body
+    // wrap in block $done (result i64)
+    body -> push_u8 2 -> push_u8 126 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 16 -> push_u8 167 -> push_u8 36 -> push_uleb 2 -> body
+    // Pass 1: update existing key
+    body -> push_u8 66 -> push_sleb 0 -> push_u8 36 -> push_uleb 5 -> body
+    body -> push_u8 2 -> push_u8 64 -> push_u8 3 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 89 -> push_u8 13 -> push_uleb 1 -> body
+    body -> push_u8 35 -> push_uleb 2 -> push_u8 35 -> push_uleb 5 -> push_u8 167 -> push_u8 65 -> push_sleb 24 -> push_u8 108 -> push_u8 106 -> push_u8 36 -> push_uleb 10 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> push_u8 66 -> push_sleb 1 -> push_u8 81 -> push_u8 4 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 35 -> push_uleb 3 -> push_u8 81 -> push_u8 4 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 35 -> push_uleb 4 -> push_u8 55 -> push_uleb 3 -> push_uleb 16 -> body
+    body -> push_u8 35 -> push_uleb 4 -> push_u8 12 -> push_uleb 4 -> push_u8 11 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 66 -> push_sleb 1 -> push_u8 124 -> push_u8 36 -> push_uleb 5 -> push_u8 12 -> push_uleb 0 -> body
+    body -> push_u8 11 -> push_u8 11 -> body
+    // Grow if len >= cap
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 89 -> push_u8 4 -> push_u8 64 -> body
+    // old_cap in g11, new_cap = old_cap * 2 -> store hdr[8]
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 36 -> push_uleb 11 -> body
+    body -> push_u8 35 -> push_uleb 11 -> push_u8 66 -> push_sleb 2 -> push_u8 126 -> push_u8 167 -> push_u8 65 -> push_sleb 24 -> push_u8 108 -> push_u8 36 -> push_uleb 10 -> body
+    // bump alloc new entries buffer -> temp on stack, move to g10 via local? Wait: copy old_entries -> new_entries using g10 = new_entries
+    body -> push_u8 35 -> push_uleb 0 -> push_u8 35 -> push_uleb 0 -> push_u8 35 -> push_uleb 10 -> push_u8 106 -> push_u8 36 -> push_uleb 0 -> push_u8 36 -> push_uleb 10 -> body
+    body -> push_u8 35 -> push_uleb 0 -> push_u8 65 -> push_sleb 65536 -> push_u8 75 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+    // zero new_cap entries in g10: g5 = 0..2*old_cap-1
+    body -> push_u8 66 -> push_sleb 0 -> push_u8 36 -> push_uleb 5 -> body
+    body -> push_u8 2 -> push_u8 64 -> push_u8 3 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 35 -> push_uleb 11 -> push_u8 66 -> push_sleb 2 -> push_u8 126 -> push_u8 89 -> push_u8 13 -> push_uleb 1 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 35 -> push_uleb 5 -> push_u8 167 -> push_u8 65 -> push_sleb 24 -> push_u8 108 -> push_u8 106 -> push_u8 66 -> push_sleb 0 -> push_u8 55 -> push_uleb 3 -> push_uleb 0 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 66 -> push_sleb 1 -> push_u8 124 -> push_u8 36 -> push_uleb 5 -> push_u8 12 -> push_uleb 0 -> body
+    body -> push_u8 11 -> push_u8 11 -> body
+    // copy old_cap entries from g2 -> g10
+    body -> push_u8 66 -> push_sleb 0 -> push_u8 36 -> push_uleb 5 -> body
+    body -> push_u8 2 -> push_u8 64 -> push_u8 3 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 35 -> push_uleb 11 -> push_u8 89 -> push_u8 13 -> push_uleb 1 -> body
+    // copy state (+0), key (+8), val (+16)
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 35 -> push_uleb 5 -> push_u8 167 -> push_u8 65 -> push_sleb 24 -> push_u8 108 -> push_u8 106 -> push_u8 35 -> push_uleb 2 -> push_u8 35 -> push_uleb 5 -> push_u8 167 -> push_u8 65 -> push_sleb 24 -> push_u8 108 -> push_u8 106 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> push_u8 55 -> push_uleb 3 -> push_uleb 0 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 35 -> push_uleb 5 -> push_u8 167 -> push_u8 65 -> push_sleb 24 -> push_u8 108 -> push_u8 106 -> push_u8 35 -> push_uleb 2 -> push_u8 35 -> push_uleb 5 -> push_u8 167 -> push_u8 65 -> push_sleb 24 -> push_u8 108 -> push_u8 106 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 55 -> push_uleb 3 -> push_uleb 8 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 35 -> push_uleb 5 -> push_u8 167 -> push_u8 65 -> push_sleb 24 -> push_u8 108 -> push_u8 106 -> push_u8 35 -> push_uleb 2 -> push_u8 35 -> push_uleb 5 -> push_u8 167 -> push_u8 65 -> push_sleb 24 -> push_u8 108 -> push_u8 106 -> push_u8 41 -> push_uleb 3 -> push_uleb 16 -> push_u8 55 -> push_uleb 3 -> push_uleb 16 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 66 -> push_sleb 1 -> push_u8 124 -> push_u8 36 -> push_uleb 5 -> push_u8 12 -> push_uleb 0 -> body
+    body -> push_u8 11 -> push_u8 11 -> body
+    // update hdr[8]=old_cap*2, hdr[16]=(i64)g10, g2=g10
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 11 -> push_u8 66 -> push_sleb 2 -> push_u8 126 -> push_u8 55 -> push_uleb 3 -> push_uleb 8 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 10 -> push_u8 173 -> push_u8 55 -> push_uleb 3 -> push_uleb 16 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 36 -> push_uleb 2 -> body
+    body -> push_u8 11 -> body
+    // Pass 2: insert into first state==0 slot
+    body -> push_u8 66 -> push_sleb 0 -> push_u8 36 -> push_uleb 5 -> body
+    body -> push_u8 2 -> push_u8 64 -> push_u8 3 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 89 -> push_u8 13 -> push_uleb 1 -> body
+    body -> push_u8 35 -> push_uleb 2 -> push_u8 35 -> push_uleb 5 -> push_u8 167 -> push_u8 65 -> push_sleb 24 -> push_u8 108 -> push_u8 106 -> push_u8 36 -> push_uleb 10 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> push_u8 66 -> push_sleb 0 -> push_u8 81 -> push_u8 4 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 66 -> push_sleb 1 -> push_u8 55 -> push_uleb 3 -> push_uleb 0 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 35 -> push_uleb 3 -> push_u8 55 -> push_uleb 3 -> push_uleb 8 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 35 -> push_uleb 4 -> push_u8 55 -> push_uleb 3 -> push_uleb 16 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> push_u8 66 -> push_sleb 1 -> push_u8 124 -> push_u8 55 -> push_uleb 3 -> push_uleb 0 -> body
+    body -> push_u8 35 -> push_uleb 4 -> push_u8 12 -> push_uleb 3 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 66 -> push_sleb 1 -> push_u8 124 -> push_u8 36 -> push_uleb 5 -> push_u8 12 -> push_uleb 0 -> body
+    body -> push_u8 11 -> push_u8 11 -> push_u8 0 -> push_u8 11 -> body
+    body -> back
+
+@wm_emit_gc_alloc body:list<int>
+    // Expects g3 = slots; yields (i64)(hdr+32)
+    // Header [all_next:+0, free_next:+8, slots:+16, state:+24 (0=free,1=alloc,2=marked)]
+    body -> push_u8 35 -> push_uleb 3 -> push_u8 66 -> push_sleb 1 -> push_u8 83 -> push_u8 35 -> push_uleb 3 -> push_u8 66 -> push_sleb 1024 -> push_u8 85 -> push_u8 114 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+    body -> push_u8 2 -> push_u8 126 -> body
+    // Pass 1: search gc_free_head (g8) with prev (g2=0)
+    body -> push_u8 35 -> push_uleb 8 -> push_u8 36 -> push_uleb 1 -> body
+    body -> push_u8 65 -> push_sleb 0 -> push_u8 36 -> push_uleb 2 -> body
+    body -> push_u8 2 -> push_u8 64 -> push_u8 3 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 65 -> push_sleb 0 -> push_u8 70 -> push_u8 13 -> push_uleb 1 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 16 -> push_u8 35 -> push_uleb 3 -> push_u8 89 -> push_u8 4 -> push_u8 64 -> body
+    // Found reusable block g1! Unlink from free list
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 167 -> push_u8 36 -> push_uleb 10 -> body
+    body -> push_u8 35 -> push_uleb 2 -> push_u8 65 -> push_sleb 0 -> push_u8 70 -> push_u8 4 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 36 -> push_uleb 8 -> push_u8 5 -> body
+    body -> push_u8 35 -> push_uleb 2 -> push_u8 35 -> push_uleb 10 -> push_u8 173 -> push_u8 55 -> push_uleb 3 -> push_uleb 8 -> push_u8 11 -> body
+    // state=1, free_next=0, live_count++
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 66 -> push_sleb 1 -> push_u8 55 -> push_uleb 3 -> push_uleb 24 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 66 -> push_sleb 0 -> push_u8 55 -> push_uleb 3 -> push_uleb 8 -> body
+    body -> push_u8 35 -> push_uleb 9 -> push_u8 66 -> push_sleb 1 -> push_u8 124 -> push_u8 36 -> push_uleb 9 -> body
+    // zero g3 payload slots
+    body -> push_u8 66 -> push_sleb 0 -> push_u8 36 -> push_uleb 5 -> body
+    body -> push_u8 2 -> push_u8 64 -> push_u8 3 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 35 -> push_uleb 3 -> push_u8 89 -> push_u8 13 -> push_uleb 1 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 5 -> push_u8 167 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> push_u8 66 -> push_sleb 0 -> push_u8 55 -> push_uleb 3 -> push_uleb 32 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 66 -> push_sleb 1 -> push_u8 124 -> push_u8 36 -> push_uleb 5 -> push_u8 12 -> push_uleb 0 -> body
+    body -> push_u8 11 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 65 -> push_sleb 32 -> push_u8 106 -> push_u8 173 -> push_u8 12 -> push_uleb 3 -> push_u8 11 -> body
+    // advance free list: g2 = g1; g1 = free_next
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 36 -> push_uleb 2 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 167 -> push_u8 36 -> push_uleb 1 -> body
+    body -> push_u8 12 -> push_uleb 0 -> push_u8 11 -> push_u8 11 -> body
+    // Pass 2: bump alloc 32 + g3 * 8
+    body -> push_u8 65 -> push_sleb 32 -> push_u8 35 -> push_uleb 3 -> push_u8 167 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> push_u8 36 -> push_uleb 10 -> body
+    body -> wm_bump_g 1 10 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 6 -> push_u8 173 -> push_u8 55 -> push_uleb 3 -> push_uleb 0 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 66 -> push_sleb 0 -> push_u8 55 -> push_uleb 3 -> push_uleb 8 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 3 -> push_u8 55 -> push_uleb 3 -> push_uleb 16 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 66 -> push_sleb 1 -> push_u8 55 -> push_uleb 3 -> push_uleb 24 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 36 -> push_uleb 6 -> body
+    body -> push_u8 35 -> push_uleb 9 -> push_u8 66 -> push_sleb 1 -> push_u8 124 -> push_u8 36 -> push_uleb 9 -> body
+    // zero g3 payload slots
+    body -> push_u8 66 -> push_sleb 0 -> push_u8 36 -> push_uleb 5 -> body
+    body -> push_u8 2 -> push_u8 64 -> push_u8 3 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 35 -> push_uleb 3 -> push_u8 89 -> push_u8 13 -> push_uleb 1 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 5 -> push_u8 167 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> push_u8 66 -> push_sleb 0 -> push_u8 55 -> push_uleb 3 -> push_uleb 32 -> body
+    body -> push_u8 35 -> push_uleb 5 -> push_u8 66 -> push_sleb 1 -> push_u8 124 -> push_u8 36 -> push_uleb 5 -> push_u8 12 -> push_uleb 0 -> body
+    body -> push_u8 11 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 65 -> push_sleb 32 -> push_u8 106 -> push_u8 173 -> body
+    body -> push_u8 11 -> body
+    body -> back
+
+@wm_emit_gc_collect body:list<int>
+    // 1. Mark phase: for each root in [16384 .. 16384 + gc_root_sp*8)
+    body -> push_u8 65 -> push_sleb 0 -> push_u8 36 -> push_uleb 10 -> body
+    body -> push_u8 2 -> push_u8 64 -> push_u8 3 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 35 -> push_uleb 7 -> push_u8 79 -> push_u8 13 -> push_uleb 1 -> body
+    // g4 = root_ptr = load64(16384 + g10 * 8)
+    body -> push_u8 65 -> push_sleb 16384 -> push_u8 35 -> push_uleb 10 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> push_u8 36 -> push_uleb 4 -> body
+    // if g4 >= 32800 && g4 <= 65528 -> hdr = g4 - 32; if state == 1 -> state = 2
+    body -> push_u8 35 -> push_uleb 4 -> push_u8 65 -> push_sleb 32800 -> push_u8 173 -> push_u8 89 -> push_u8 4 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 4 -> push_u8 65 -> push_sleb 65528 -> push_u8 173 -> push_u8 87 -> push_u8 4 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 4 -> push_u8 167 -> push_u8 65 -> push_sleb 32 -> push_u8 107 -> push_u8 36 -> push_uleb 1 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 24 -> push_u8 66 -> push_sleb 1 -> push_u8 81 -> push_u8 4 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 66 -> push_sleb 2 -> push_u8 55 -> push_uleb 3 -> push_uleb 24 -> push_u8 11 -> push_u8 11 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 10 -> push_u8 65 -> push_sleb 1 -> push_u8 106 -> push_u8 36 -> push_uleb 10 -> push_u8 12 -> push_uleb 0 -> body
+    body -> push_u8 11 -> push_u8 11 -> body
+    // 2. Sweep phase: rebuild gc_free_head (g8) and recount gc_live_count (g9)
+    body -> push_u8 65 -> push_sleb 0 -> push_u8 36 -> push_uleb 8 -> body
+    body -> push_u8 66 -> push_sleb 0 -> push_u8 36 -> push_uleb 9 -> body
+    body -> push_u8 35 -> push_uleb 6 -> push_u8 36 -> push_uleb 1 -> body
+    body -> push_u8 2 -> push_u8 64 -> push_u8 3 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 65 -> push_sleb 0 -> push_u8 70 -> push_u8 13 -> push_uleb 1 -> body
+    // if state == 2 -> state = 1, live++ else -> state = 0, push onto free list
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 24 -> push_u8 66 -> push_sleb 2 -> push_u8 81 -> push_u8 4 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 66 -> push_sleb 1 -> push_u8 55 -> push_uleb 3 -> push_uleb 24 -> body
+    body -> push_u8 35 -> push_uleb 9 -> push_u8 66 -> push_sleb 1 -> push_u8 124 -> push_u8 36 -> push_uleb 9 -> push_u8 5 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 66 -> push_sleb 0 -> push_u8 55 -> push_uleb 3 -> push_uleb 24 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 8 -> push_u8 173 -> push_u8 55 -> push_uleb 3 -> push_uleb 8 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 36 -> push_uleb 8 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> push_u8 167 -> push_u8 36 -> push_uleb 1 -> body
+    body -> push_u8 12 -> push_uleb 0 -> push_u8 11 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 9 -> body
+    body -> back
+
+@wm_emit_gc_load body:list<int>
+    // Expects g1 = hdr (ptr - 32), g3 = idx; traps if free or OOB
+    body -> wm_hdr_chk 1 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 24 -> push_u8 66 -> push_sleb 0 -> push_u8 81 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 3 -> push_u8 66 -> push_sleb 0 -> push_u8 83 -> push_u8 35 -> push_uleb 3 -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 16 -> push_u8 89 -> push_u8 114 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 3 -> push_u8 167 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> push_u8 41 -> push_uleb 3 -> push_uleb 32 -> body
+    body -> back
+
+@wm_emit_gc_store body:list<int>
+    // Expects g1 = hdr (ptr - 32), g3 = idx, g4 = val; traps if free or OOB
+    body -> wm_hdr_chk 1 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 24 -> push_u8 66 -> push_sleb 0 -> push_u8 81 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 3 -> push_u8 66 -> push_sleb 0 -> push_u8 83 -> push_u8 35 -> push_uleb 3 -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 16 -> push_u8 89 -> push_u8 114 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 3 -> push_u8 167 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> push_u8 35 -> push_uleb 4 -> push_u8 55 -> push_uleb 3 -> push_uleb 32 -> body
+    body -> push_u8 35 -> push_uleb 4 -> body
+    body -> back
+
+@wm_emit_gc_free_count body:list<int>
+    body -> push_u8 66 -> push_sleb 0 -> push_u8 36 -> push_uleb 4 -> body
+    body -> push_u8 35 -> push_uleb 8 -> push_u8 36 -> push_uleb 1 -> body
+    body -> push_u8 2 -> push_u8 64 -> push_u8 3 -> push_u8 64 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 65 -> push_sleb 0 -> push_u8 70 -> push_u8 13 -> push_uleb 1 -> body
+    body -> push_u8 35 -> push_uleb 4 -> push_u8 66 -> push_sleb 1 -> push_u8 124 -> push_u8 36 -> push_uleb 4 -> body
+    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 167 -> push_u8 36 -> push_uleb 1 -> body
+    body -> push_u8 12 -> push_uleb 0 -> push_u8 11 -> push_u8 11 -> body
+    body -> push_u8 35 -> push_uleb 4 -> body
+    body -> back
+
+@emit_wasm_module src:string
+    src -> text.replace "\r\n" "\n" -> norm
+    norm -> text.split "\n" -> lines
+
+    // Discover functions: @name p1:int p2:int ...
+    empty_strs -> fn_names
+    empty_bytes -> fn_pcounts
+    empty_bytes -> fn_start_lines
+    empty_bytes -> fn_end_lines
+    empty_int_map -> fn_idx_map
+    empty_int_map -> fn_pcount_map
+    0 - 1 -> set main_fidx
+
+    lines -> collections.count -> total_lines
+    0 -> set li
+    0 - 1 -> set cur_fi
+    loop total_lines
+        lines -> collections.at li | "" -> rline
+        rline -> text.trim -> tline
+        tline -> text.starts_with "@" -> is_fn
+        is_fn
+            yes ->
+                cur_fi >= 0
+                    yes ->
+                        fn_end_lines -> collections.add li -> fn_end_lines
+                tline -> text.remove 0 | "" -> decl
+                decl -> text.split " " -> parts
+                parts -> collections.at 0 | "" -> fname
+                0 -> set pc
+                parts -> collections.count -> pcnt
+                1 -> set pi
+                loop pcnt
+                    pi >= pcnt
+                        yes ->
+                            stop
+                    parts -> collections.at pi | "" -> pt
+                    pt -> text.trim -> pt2
+                    pt2 -> text.is_empty -> pe
+                    pe == false
+                        yes ->
+                            pc + 1 -> pc
+                    pi + 1 -> pi
+                fn_names -> collections.count -> fi
+                fn_names -> collections.add fname -> fn_names
+                fn_pcounts -> collections.add pc -> fn_pcounts
+                fn_start_lines -> collections.add li -> fn_start_lines
+                fn_idx_map -> collections.put fname fi -> fn_idx_map
+                fn_pcount_map -> collections.put fname pc -> fn_pcount_map
+                fname == "main"
+                    yes ->
+                        fi -> main_fidx
+                fi -> cur_fi
+        li + 1 -> li
+    cur_fi >= 0
+        yes ->
+            fn_end_lines -> collections.add total_lines -> fn_end_lines
+
+    main_fidx < 0
+        yes ->
+            "missing @main function for wasm target" -> debug.fail
+
+    // Data segment bytes (starts at linear memory offset 16)
+    empty_bytes -> data_bytes
+    16 -> set data_off
+
+    // Code bodies for each user function (func indices start at 4 after 4 imports)
+    empty_bytes -> code_sec_body
+    fn_names -> collections.count -> n_funcs
+    code_sec_body -> push_uleb n_funcs -> code_sec_body
+
+    0 -> set fi
+    loop n_funcs
+        fn_names -> collections.at fi | "" -> fname
+        fn_pcounts -> collections.at fi | 0 -> pc
+        fn_start_lines -> collections.at fi | 0 -> sl
+        fn_end_lines -> collections.at fi | 0 -> el
+        fname == "main" -> is_main
+
+        // Parameter locals: indices 0..pc-1
+        empty_int_map -> loc_map
+        empty_int_map -> loc_is_str
+        empty_int_map -> str_ptr_map
+        empty_int_map -> str_len_map
+        lines -> collections.at sl | "" -> hdr_line
+        hdr_line -> text.trim -> hdr_t
+        hdr_t -> text.remove 0 | "" -> hdr_d
+        hdr_d -> text.split " " -> hparts
+        0 -> set lcount
+        1 -> set pi
+        hparts -> collections.count -> hcnt
+        loop hcnt
+            pi >= hcnt
+                yes ->
+                    stop
+            hparts -> collections.at pi | "" -> htok
+            htok -> text.trim -> htok2
+            htok2 -> text.is_empty -> he
+            he == false
+                yes ->
+                    htok2 -> text.split ":" -> hp
+                    hp -> collections.at 0 | "" -> pname
+                    loc_map -> collections.put pname lcount -> loc_map
+                    lcount + 1 -> lcount
+            pi + 1 -> pi
+
+        // Reserve 1 scratch local for loop counters & temp values per function (up to 4 nested loops)
+        pc -> set n_params
+        lcount -> set base_extra
+        lcount -> set next_loc
+
+        empty_bytes -> body
+        empty_bytes -> frame_kinds
+        empty_bytes -> frame_indents
+        empty_bytes -> frame_ctrs
+
+        // Track line index inside function body
+        sl + 1 -> set cur_l
+        loop el
+            cur_l >= el
+                yes ->
+                    stop
+            cur_l + 1 -> lno
+            lines -> collections.at cur_l | "" -> rline
+            rline -> text.trim -> tline
+            tline -> text.is_empty -> lemp
+            tline -> text.starts_with "//" -> lcmt
+            lemp or lcmt -> lskip
+            lskip
+                yes ->
+                    cur_l + 1 -> cur_l
+                    next
+            rline -> count_indent lno -> ind
+
+            // Handle `no ->` (keep top `if` open as `else` without closing it)
+            tline == "no ->"
+                yes ->
+                    body -> push_u8 5 -> body
+                    cur_l + 1 -> cur_l
+                    next
+
+            // Close open block/if/loop frames whose indent >= current line indent
+            loop true
+                frame_kinds -> collections.count -> fcnt
+                fcnt == 0
+                    yes ->
+                        stop
+                fcnt - 1 -> ftop
+                frame_indents -> collections.at ftop | 0 -> find
+                ind <= find
+                    yes ->
+                        frame_kinds -> collections.at ftop | 0 -> fk
+                        fk == 1
+                            yes ->
+                                // Close `if`
+                                body -> push_u8 11 -> body
+                                frame_kinds -> collections.take ftop | [] -> frame_kinds
+                                frame_indents -> collections.take ftop | [] -> frame_indents
+                                frame_ctrs -> collections.take ftop | [] -> frame_ctrs
+                            no ->
+                                fk == 2
+                                    yes ->
+                                        // Close `loop`: ctr = ctr - 1; br_if 0; end; end
+                                        frame_ctrs -> collections.at ftop | 0 -> cslot
+                                        body -> push_u8 32 -> push_uleb cslot -> body
+                                        body -> push_u8 66 -> push_sleb 1 -> body
+                                        body -> push_u8 125 -> body
+                                        body -> push_u8 34 -> push_uleb cslot -> body
+                                        body -> push_u8 66 -> push_sleb 0 -> body
+                                        body -> push_u8 85 -> body
+                                        body -> push_u8 13 -> push_uleb 0 -> body
+                                        body -> push_u8 11 -> body
+                                        body -> push_u8 11 -> body
+                                        frame_kinds -> collections.take ftop | [] -> frame_kinds
+                                        frame_indents -> collections.take ftop | [] -> frame_indents
+                                        frame_ctrs -> collections.take ftop | [] -> frame_ctrs
+                                    no ->
+                                        stop
+                    no ->
+                        stop
+
+            // Handle `yes ->`
+            tline == "yes ->"
+                yes ->
+                    // Top of stack holds i64 (0/1) from previous comparison; wrap to i32 and open `if`
+                    body -> push_u8 167 -> body
+                    body -> push_u8 4 -> push_u8 64 -> body
+                    frame_kinds -> collections.add 1 -> frame_kinds
+                    frame_indents -> collections.add ind -> frame_indents
+                    frame_ctrs -> collections.add 0 -> frame_ctrs
+                    cur_l + 1 -> cur_l
+                    next
+
+            // Handle `loop <count>`
+            tline -> text.starts_with "loop " -> is_lp
+            is_lp
+                yes ->
+                    tline -> text.remove 0 | "" -> t1
+                    t1 -> text.remove 0 | "" -> t2
+                    t2 -> text.remove 0 | "" -> t3
+                    t3 -> text.remove 0 | "" -> t4
+                    t4 -> text.remove 0 | "" -> lp_arg
+                    lp_arg -> text.trim -> lp_a
+                    next_loc -> set cslot
+                    next_loc + 1 -> next_loc
+                    // Initialize counter
+                    lp_a -> is_int_lit -> lp_is_int
+                    lp_is_int
+                        yes ->
+                            lp_a -> convert.to_int | 0 -> lpv
+                            body -> push_u8 66 -> push_sleb lpv -> body
+                        no ->
+                            loc_map -> collections.contains_key lp_a -> lp_hl
+                            lp_hl == false
+                                yes ->
+                                    "unknown loop bound in wasm target: " -> text.append lp_a -> debug.fail
+                            loc_map -> collections.get_or lp_a 0 -> lslot
+                            body -> push_u8 32 -> push_uleb lslot -> body
+                    body -> push_u8 33 -> push_uleb cslot -> body
+                    // block { if (ctr > 0) { loop { ... } } } -> simpler: block { loop { br_if/end } }
+                    // Use block (0x02 0x40), loop (0x03 0x40), guarded on ctr <= 0 -> br 1
+                    body -> push_u8 2 -> push_u8 64 -> body
+                    body -> push_u8 3 -> push_u8 64 -> body
+                    body -> push_u8 32 -> push_uleb cslot -> body
+                    body -> push_u8 66 -> push_sleb 0 -> body
+                    body -> push_u8 87 -> body
+                    body -> push_u8 13 -> push_uleb 1 -> body
+                    frame_kinds -> collections.add 2 -> frame_kinds
+                    frame_indents -> collections.add ind -> frame_indents
+                    frame_ctrs -> collections.add cslot -> frame_ctrs
+                    cur_l + 1 -> cur_l
+                    next
+
+            // Parse pipeline stages split by " -> "
+            tline -> text.split " -> " -> stages
+            stages -> collections.count -> scnt
+            stages -> collections.at 0 | "" -> text.trim -> st0
+
+            // Check capability-denied host calls anywhere in stage 0
+            st0 -> text.split " " -> st0_toks
+            st0_toks -> collections.at 0 | "" -> st0_head
+            st0_head -> is_cap_denied_call -> is_denied
+            is_denied
+                yes ->
+                    st0_head -> text.bytes -> dbs
+                    dbs -> collections.count -> dlen
+                    data_off -> set dptr
+                    data_bytes -> push_bytes dbs -> data_bytes
+                    data_off + dlen -> data_off
+                    body -> push_u8 65 -> push_sleb dptr -> body
+                    body -> push_u8 65 -> push_sleb dlen -> body
+                    body -> push_u8 16 -> push_uleb 2 -> body
+                    body -> push_u8 172 -> body
+                    body -> push_u8 15 -> body
+                    cur_l + 1 -> cur_l
+                    next
+
+            // Emit stage 0 expression onto WASM stack (as i64, OR mark is_str_expr)
+            false -> set s0_is_str
+            0 -> set s0_str_ptr
+            0 -> set s0_str_len
+            "" -> set s0_str_var
+
+            st0 -> is_quoted_lit -> st0_q
+            st0_q
+                yes ->
+                    st0 -> unquote_str -> sval
+                    sval -> text.bytes -> sbs
+                    sbs -> collections.count -> slen
+                    data_off -> set s0_str_ptr
+                    slen -> s0_str_len
+                    data_bytes -> push_bytes sbs -> data_bytes
+                    data_off + slen -> data_off
+                    true -> s0_is_str
+                no ->
+                    st0 -> text.split " " -> toks
+                    toks -> collections.count -> tcnt
+                    false -> set emitted_expr
+                    tcnt == 3
+                        yes ->
+                            toks -> collections.at 0 | "" -> op_l
+                            toks -> collections.at 1 | "" -> op_s
+                            toks -> collections.at 2 | "" -> op_r
+                            0 -> set wop
+                            false -> set is_cmp
+                            op_s == "+"
+                                yes ->
+                                    124 -> wop
+                            op_s == "-"
+                                yes ->
+                                    125 -> wop
+                            op_s == "*"
+                                yes ->
+                                    126 -> wop
+                            op_s == "/"
+                                yes ->
+                                    127 -> wop
+                            op_s == "%"
+                                yes ->
+                                    129 -> wop
+                            op_s == "=="
+                                yes ->
+                                    81 -> wop
+                                    true -> is_cmp
+                            op_s == "!="
+                                yes ->
+                                    82 -> wop
+                                    true -> is_cmp
+                            op_s == "<"
+                                yes ->
+                                    83 -> wop
+                                    true -> is_cmp
+                            op_s == ">"
+                                yes ->
+                                    85 -> wop
+                                    true -> is_cmp
+                            op_s == "<="
+                                yes ->
+                                    87 -> wop
+                                    true -> is_cmp
+                            op_s == ">="
+                                yes ->
+                                    89 -> wop
+                                    true -> is_cmp
+                            op_s == "&"
+                                yes ->
+                                    131 -> wop
+                            op_s == "band"
+                                yes ->
+                                    131 -> wop
+                            op_s == "bor"
+                                yes ->
+                                    132 -> wop
+                            op_s == "^"
+                                yes ->
+                                    133 -> wop
+                            op_s == "bxor"
+                                yes ->
+                                    133 -> wop
+                            op_s == "<<"
+                                yes ->
+                                    134 -> wop
+                            op_s == "shl"
+                                yes ->
+                                    134 -> wop
+                            op_s == ">>"
+                                yes ->
+                                    135 -> wop
+                            op_s == "shr"
+                                yes ->
+                                    135 -> wop
+                            wop != 0
+                                yes ->
+                                    op_l -> is_int_lit -> lh_i
+                                    lh_i
+                                        yes ->
+                                            op_l -> convert.to_int | 0 -> lv
+                                            body -> push_u8 66 -> push_sleb lv -> body
+                                        no ->
+                                            loc_map -> collections.get_or op_l 0 -> ls
+                                            body -> push_u8 32 -> push_uleb ls -> body
+                                    op_r -> is_int_lit -> rh_i
+                                    rh_i
+                                        yes ->
+                                            op_r -> convert.to_int | 0 -> rv
+                                            body -> push_u8 66 -> push_sleb rv -> body
+                                        no ->
+                                            loc_map -> collections.get_or op_r 0 -> rs
+                                            body -> push_u8 32 -> push_uleb rs -> body
+                                    body -> push_u8 wop -> body
+                                    is_cmp
+                                        yes ->
+                                            body -> push_u8 172 -> body
+                                    true -> emitted_expr
+                    emitted_expr == false
+                        yes ->
+                            st0 == "true"
+                                yes ->
+                                    body -> push_u8 66 -> push_sleb 1 -> body
+                                    true -> emitted_expr
+                    emitted_expr == false
+                        yes ->
+                            st0 == "false"
+                                yes ->
+                                    body -> push_u8 66 -> push_sleb 0 -> body
+                                    true -> emitted_expr
+                    emitted_expr == false
+                        yes ->
+                            st0 -> is_int_lit -> st0_int
+                            st0_int
+                                yes ->
+                                    st0 -> convert.to_int | 0 -> iv
+                                    body -> push_u8 66 -> push_sleb iv -> body
+                                    true -> emitted_expr
+                    emitted_expr == false
+                        yes ->
+                            loc_map -> collections.contains_key st0 -> st0_loc
+                            st0_loc
+                                yes ->
+                                    loc_is_str -> collections.contains_key st0 -> st0_ls
+                                    st0_ls
+                                        yes ->
+                                            true -> s0_is_str
+                                            st0 -> s0_str_var
+                                            str_ptr_map -> collections.get_or st0 0 -> s0_str_ptr
+                                            str_len_map -> collections.get_or st0 0 -> s0_str_len
+                                        no ->
+                                            loc_map -> collections.get_or st0 0 -> lslot
+                                            body -> push_u8 32 -> push_uleb lslot -> body
+                                    true -> emitted_expr
+                    emitted_expr == false
+                        yes ->
+                            // Linear-memory heap intrinsic: wasm_mem.alloc <slots>
+                            st0_head == "wasm_mem.alloc"
+                                yes ->
+                                    toks -> collections.count -> wm_tc
+                                    wm_tc != 2
+                                        yes ->
+                                            lno -> convert.to_str -> lno_s
+                                            "wasm_mem.alloc expects 1 arg at line " -> text.append lno_s -> debug.fail
+                                    toks -> collections.at 1 | "" -> wm_a1
+                                    // Push current heap_ptr as result base
+                                    body -> push_u8 35 -> push_uleb 0 -> push_u8 173 -> body
+                                    // Advance heap_ptr += slots * 8, trap if > 65536
+                                    body -> push_u8 35 -> push_uleb 0 -> body
+                                    wm_a1 -> is_int_lit -> wm_i1
+                                    wm_i1
+                                        yes ->
+                                            wm_a1 -> convert.to_int | 0 -> wm_v1
+                                            body -> push_u8 65 -> push_sleb wm_v1 -> body
+                                        no ->
+                                            loc_map -> collections.get_or wm_a1 0 -> wm_s1
+                                            body -> push_u8 32 -> push_uleb wm_s1 -> push_u8 167 -> body
+                                    body -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> body
+                                    body -> push_u8 36 -> push_uleb 0 -> body
+                                    body -> push_u8 35 -> push_uleb 0 -> push_u8 65 -> push_sleb 65536 -> push_u8 75 -> body
+                                    body -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+                                    true -> emitted_expr
+                    emitted_expr == false
+                        yes ->
+                            // Linear-memory heap intrinsic: wasm_mem.load_i64 <ptr> <idx>
+                            st0_head == "wasm_mem.load_i64"
+                                yes ->
+                                    toks -> collections.count -> wm_tc
+                                    wm_tc != 3
+                                        yes ->
+                                            lno -> convert.to_str -> lno_s
+                                            "wasm_mem.load_i64 expects 2 args at line " -> text.append lno_s -> debug.fail
+                                    toks -> collections.at 1 | "" -> wm_ptr
+                                    toks -> collections.at 2 | "" -> wm_idx
+                                    // addr = (i32)ptr + (i32)idx * 8
+                                    wm_ptr -> is_int_lit -> wm_ip
+                                    wm_ip
+                                        yes ->
+                                            wm_ptr -> convert.to_int | 0 -> wm_vp
+                                            body -> push_u8 65 -> push_sleb wm_vp -> body
+                                        no ->
+                                            loc_map -> collections.get_or wm_ptr 0 -> wm_sp
+                                            body -> push_u8 32 -> push_uleb wm_sp -> push_u8 167 -> body
+                                    wm_idx -> is_int_lit -> wm_ii
+                                    wm_ii
+                                        yes ->
+                                            wm_idx -> convert.to_int | 0 -> wm_vi
+                                            body -> push_u8 65 -> push_sleb wm_vi -> body
+                                        no ->
+                                            loc_map -> collections.get_or wm_idx 0 -> wm_si
+                                            body -> push_u8 32 -> push_uleb wm_si -> push_u8 167 -> body
+                                    body -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> body
+                                    // i64.load align=3 offset=0 (traps automatically if OOB >= 65536)
+                                    body -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> body
+                                    true -> emitted_expr
+                    emitted_expr == false
+                        yes ->
+                            // Linear-memory heap intrinsic: wasm_mem.store_i64 <ptr> <idx> <val>
+                            st0_head == "wasm_mem.store_i64"
+                                yes ->
+                                    toks -> collections.count -> wm_tc
+                                    wm_tc != 4
+                                        yes ->
+                                            lno -> convert.to_str -> lno_s
+                                            "wasm_mem.store_i64 expects 3 args at line " -> text.append lno_s -> debug.fail
+                                    toks -> collections.at 1 | "" -> wm_ptr
+                                    toks -> collections.at 2 | "" -> wm_idx
+                                    toks -> collections.at 3 | "" -> wm_val
+                                    wm_ptr -> is_int_lit -> wm_ip
+                                    wm_ip
+                                        yes ->
+                                            wm_ptr -> convert.to_int | 0 -> wm_vp
+                                            body -> push_u8 65 -> push_sleb wm_vp -> body
+                                        no ->
+                                            loc_map -> collections.get_or wm_ptr 0 -> wm_sp
+                                            body -> push_u8 32 -> push_uleb wm_sp -> push_u8 167 -> body
+                                    wm_idx -> is_int_lit -> wm_ii
+                                    wm_ii
+                                        yes ->
+                                            wm_idx -> convert.to_int | 0 -> wm_vi
+                                            body -> push_u8 65 -> push_sleb wm_vi -> body
+                                        no ->
+                                            loc_map -> collections.get_or wm_idx 0 -> wm_si
+                                            body -> push_u8 32 -> push_uleb wm_si -> push_u8 167 -> body
+                                    body -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> body
+                                    wm_val -> is_int_lit -> wm_iv
+                                    wm_iv
+                                        yes ->
+                                            wm_val -> convert.to_int | 0 -> wm_vv
+                                            body -> push_u8 66 -> push_sleb wm_vv -> body
+                                        no ->
+                                            loc_map -> collections.get_or wm_val 0 -> wm_sv
+                                            body -> push_u8 32 -> push_uleb wm_sv -> body
+                                    // i64.store align=3 offset=0
+                                    body -> push_u8 55 -> push_uleb 3 -> push_uleb 0 -> body
+                                    // Yield 0 (i64) so downstream pipeline stays uniform
+                                    body -> push_u8 66 -> push_sleb 0 -> body
+                                    true -> emitted_expr
+                    emitted_expr == false
+                        yes ->
+                            // IEEE-754 f64 intrinsics bit-boxed in uniform i64 slots (Wave 33)
+                            st0_head == "wasm_f64.from_int"
+                                yes ->
+                                    toks -> collections.count -> wf_tc
+                                    wf_tc != 2
+                                        yes ->
+                                            lno -> convert.to_str -> lno_s
+                                            "wasm_f64.from_int expects 1 arg at line " -> text.append lno_s -> debug.fail
+                                    toks -> collections.at 1 | "" -> wf_a1
+                                    wf_a1 -> is_int_lit -> wf_i1
+                                    wf_i1
+                                        yes ->
+                                            wf_a1 -> convert.to_int | 0 -> wf_v1
+                                            body -> push_u8 66 -> push_sleb wf_v1 -> body
+                                        no ->
+                                            loc_map -> collections.get_or wf_a1 0 -> wf_s1
+                                            body -> push_u8 32 -> push_uleb wf_s1 -> body
+                                    // f64.convert_i64_s (0xb9), i64.reinterpret_f64 (0xbd)
+                                    body -> push_u8 185 -> push_u8 189 -> body
+                                    true -> emitted_expr
+                    emitted_expr == false
+                        yes ->
+                            st0_head == "wasm_f64.to_int"
+                                yes ->
+                                    toks -> collections.count -> wf_tc
+                                    wf_tc != 2
+                                        yes ->
+                                            lno -> convert.to_str -> lno_s
+                                            "wasm_f64.to_int expects 1 arg at line " -> text.append lno_s -> debug.fail
+                                    toks -> collections.at 1 | "" -> wf_a1
+                                    loc_map -> collections.get_or wf_a1 0 -> wf_s1
+                                    body -> push_u8 32 -> push_uleb wf_s1 -> body
+                                    // f64.reinterpret_i64 (0xbf), i64.trunc_f64_s (0xb0)
+                                    body -> push_u8 191 -> push_u8 176 -> body
+                                    true -> emitted_expr
+                    emitted_expr == false
+                        yes ->
+                            st0_head -> text.starts_with "wasm_f64." -> wf_is_pref
+                            wf_is_pref
+                                yes ->
+                                    0 -> set wf_op
+                                    false -> set wf_cmp
+                                    st0_head == "wasm_f64.add"
+                                        yes ->
+                                            160 -> wf_op
+                                    st0_head == "wasm_f64.sub"
+                                        yes ->
+                                            161 -> wf_op
+                                    st0_head == "wasm_f64.mul"
+                                        yes ->
+                                            162 -> wf_op
+                                    st0_head == "wasm_f64.div"
+                                        yes ->
+                                            163 -> wf_op
+                                    st0_head == "wasm_f64.eq"
+                                        yes ->
+                                            97 -> wf_op
+                                            true -> wf_cmp
+                                    st0_head == "wasm_f64.lt"
+                                        yes ->
+                                            99 -> wf_op
+                                            true -> wf_cmp
+                                    st0_head == "wasm_f64.gt"
+                                        yes ->
+                                            100 -> wf_op
+                                            true -> wf_cmp
+                                    wf_op != 0
+                                        yes ->
+                                            toks -> collections.count -> wf_tc
+                                            wf_tc != 3
+                                                yes ->
+                                                    lno -> convert.to_str -> lno_s
+                                                    "wasm_f64 binary op expects 2 args at line " -> text.append lno_s -> debug.fail
+                                            toks -> collections.at 1 | "" -> wf_a1
+                                            toks -> collections.at 2 | "" -> wf_a2
+                                            loc_map -> collections.get_or wf_a1 0 -> wf_s1
+                                            loc_map -> collections.get_or wf_a2 0 -> wf_s2
+                                            body -> push_u8 32 -> push_uleb wf_s1 -> push_u8 191 -> body
+                                            body -> push_u8 32 -> push_uleb wf_s2 -> push_u8 191 -> body
+                                            body -> push_u8 wf_op -> body
+                                            wf_cmp
+                                                yes ->
+                                                    body -> push_u8 172 -> body
+                                                no ->
+                                                    body -> push_u8 189 -> body
+                                            true -> emitted_expr
+                    emitted_expr == false
+                        yes ->
+                            // Dynamic linear-memory list intrinsics (Wave 34): header [len:i64, cap:i64, data_ptr:i64]
+                            st0_head == "wasm_list.new"
+                                yes ->
+                                    toks -> collections.count -> wl_tc
+                                    wl_tc != 2
+                                        yes ->
+                                            lno -> convert.to_str -> lno_s
+                                            "wasm_list.new expects 1 arg at line " -> text.append lno_s -> debug.fail
+                                    toks -> collections.at 1 | "" -> wl_a1
+                                    wl_a1 -> is_int_lit -> wl_i1
+                                    wl_i1
+                                        yes ->
+                                            wl_a1 -> convert.to_int | 0 -> wl_v1
+                                            body -> push_u8 66 -> push_sleb wl_v1 -> body
+                                        no ->
+                                            loc_map -> collections.get_or wl_a1 0 -> wl_s1
+                                            body -> push_u8 32 -> push_uleb wl_s1 -> body
+                                    body -> push_u8 36 -> push_uleb 3 -> body
+                                    // trap if cap < 0
+                                    body -> push_u8 35 -> push_uleb 3 -> push_u8 66 -> push_sleb 0 -> push_u8 83 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+                                    // clamp cap == 0 to 1
+                                    body -> push_u8 35 -> push_uleb 3 -> push_u8 66 -> push_sleb 0 -> push_u8 81 -> push_u8 4 -> push_u8 64 -> push_u8 66 -> push_sleb 1 -> push_u8 36 -> push_uleb 3 -> push_u8 11 -> body
+                                    // alloc 24-byte header in global.1
+                                    body -> push_u8 35 -> push_uleb 0 -> push_u8 36 -> push_uleb 1 -> body
+                                    body -> push_u8 35 -> push_uleb 0 -> push_u8 65 -> push_sleb 24 -> push_u8 106 -> push_u8 36 -> push_uleb 0 -> body
+                                    body -> push_u8 35 -> push_uleb 0 -> push_u8 65 -> push_sleb 65536 -> push_u8 75 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+                                    // alloc cap*8 data buffer in global.2
+                                    body -> push_u8 35 -> push_uleb 0 -> push_u8 36 -> push_uleb 2 -> body
+                                    body -> push_u8 35 -> push_uleb 0 -> push_u8 35 -> push_uleb 3 -> push_u8 167 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> push_u8 36 -> push_uleb 0 -> body
+                                    body -> push_u8 35 -> push_uleb 0 -> push_u8 65 -> push_sleb 65536 -> push_u8 75 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+                                    // header[0]=0, header[8]=cap, header[16]=(i64)data_ptr
+                                    body -> push_u8 35 -> push_uleb 1 -> push_u8 66 -> push_sleb 0 -> push_u8 55 -> push_uleb 3 -> push_uleb 0 -> body
+                                    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 3 -> push_u8 55 -> push_uleb 3 -> push_uleb 8 -> body
+                                    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 2 -> push_u8 173 -> push_u8 55 -> push_uleb 3 -> push_uleb 16 -> body
+                                    // yield (i64)header_ptr
+                                    body -> push_u8 35 -> push_uleb 1 -> push_u8 173 -> body
+                                    true -> emitted_expr
+                    emitted_expr == false
+                        yes ->
+                            st0_head == "wasm_list.len"
+                                yes ->
+                                    toks -> collections.count -> wl_tc
+                                    wl_tc != 2
+                                        yes ->
+                                            lno -> convert.to_str -> lno_s
+                                            "wasm_list.len expects 1 arg at line " -> text.append lno_s -> debug.fail
+                                    toks -> collections.at 1 | "" -> wl_a1
+                                    loc_map -> collections.get_or wl_a1 0 -> wl_s1
+                                    body -> push_u8 32 -> push_uleb wl_s1 -> push_u8 167 -> push_u8 36 -> push_uleb 1 -> body
+                                    body -> push_u8 35 -> push_uleb 1 -> push_u8 65 -> push_sleb 32768 -> push_u8 73 -> push_u8 35 -> push_uleb 1 -> push_u8 65 -> push_sleb 65512 -> push_u8 75 -> push_u8 114 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+                                    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> body
+                                    true -> emitted_expr
+                    emitted_expr == false
+                        yes ->
+                            st0_head == "wasm_list.get"
+                                yes ->
+                                    toks -> collections.count -> wl_tc
+                                    wl_tc != 3
+                                        yes ->
+                                            lno -> convert.to_str -> lno_s
+                                            "wasm_list.get expects 2 args at line " -> text.append lno_s -> debug.fail
+                                    toks -> collections.at 1 | "" -> wl_a1
+                                    toks -> collections.at 2 | "" -> wl_a2
+                                    loc_map -> collections.get_or wl_a1 0 -> wl_s1
+                                    body -> push_u8 32 -> push_uleb wl_s1 -> push_u8 167 -> push_u8 36 -> push_uleb 1 -> body
+                                    wl_a2 -> is_int_lit -> wl_i2
+                                    wl_i2
+                                        yes ->
+                                            wl_a2 -> convert.to_int | 0 -> wl_v2
+                                            body -> push_u8 66 -> push_sleb wl_v2 -> body
+                                        no ->
+                                            loc_map -> collections.get_or wl_a2 0 -> wl_s2
+                                            body -> push_u8 32 -> push_uleb wl_s2 -> body
+                                    body -> push_u8 36 -> push_uleb 3 -> body
+                                    // header bounds check
+                                    body -> push_u8 35 -> push_uleb 1 -> push_u8 65 -> push_sleb 32768 -> push_u8 73 -> push_u8 35 -> push_uleb 1 -> push_u8 65 -> push_sleb 65512 -> push_u8 75 -> push_u8 114 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+                                    // index bounds check: idx < 0 || idx >= len
+                                    body -> push_u8 35 -> push_uleb 3 -> push_u8 66 -> push_sleb 0 -> push_u8 83 -> push_u8 35 -> push_uleb 3 -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> push_u8 89 -> push_u8 114 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+                                    // load data_ptr + idx * 8
+                                    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 16 -> push_u8 167 -> body
+                                    body -> push_u8 35 -> push_uleb 3 -> push_u8 167 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> body
+                                    body -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> body
+                                    true -> emitted_expr
+                    emitted_expr == false
+                        yes ->
+                            st0_head == "wasm_list.set"
+                                yes ->
+                                    toks -> collections.count -> wl_tc
+                                    wl_tc != 4
+                                        yes ->
+                                            lno -> convert.to_str -> lno_s
+                                            "wasm_list.set expects 3 args at line " -> text.append lno_s -> debug.fail
+                                    toks -> collections.at 1 | "" -> wl_a1
+                                    toks -> collections.at 2 | "" -> wl_a2
+                                    toks -> collections.at 3 | "" -> wl_a3
+                                    loc_map -> collections.get_or wl_a1 0 -> wl_s1
+                                    body -> push_u8 32 -> push_uleb wl_s1 -> push_u8 167 -> push_u8 36 -> push_uleb 1 -> body
+                                    wl_a2 -> is_int_lit -> wl_i2
+                                    wl_i2
+                                        yes ->
+                                            wl_a2 -> convert.to_int | 0 -> wl_v2
+                                            body -> push_u8 66 -> push_sleb wl_v2 -> body
+                                        no ->
+                                            loc_map -> collections.get_or wl_a2 0 -> wl_s2
+                                            body -> push_u8 32 -> push_uleb wl_s2 -> body
+                                    body -> push_u8 36 -> push_uleb 3 -> body
+                                    wl_a3 -> is_int_lit -> wl_i3
+                                    wl_i3
+                                        yes ->
+                                            wl_a3 -> convert.to_int | 0 -> wl_v3
+                                            body -> push_u8 66 -> push_sleb wl_v3 -> body
+                                        no ->
+                                            loc_map -> collections.get_or wl_a3 0 -> wl_s3
+                                            body -> push_u8 32 -> push_uleb wl_s3 -> body
+                                    body -> push_u8 36 -> push_uleb 4 -> body
+                                    body -> push_u8 35 -> push_uleb 1 -> push_u8 65 -> push_sleb 32768 -> push_u8 73 -> push_u8 35 -> push_uleb 1 -> push_u8 65 -> push_sleb 65512 -> push_u8 75 -> push_u8 114 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+                                    body -> push_u8 35 -> push_uleb 3 -> push_u8 66 -> push_sleb 0 -> push_u8 83 -> push_u8 35 -> push_uleb 3 -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> push_u8 89 -> push_u8 114 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+                                    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 16 -> push_u8 167 -> body
+                                    body -> push_u8 35 -> push_uleb 3 -> push_u8 167 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> body
+                                    body -> push_u8 35 -> push_uleb 4 -> push_u8 55 -> push_uleb 3 -> push_uleb 0 -> body
+                                    body -> push_u8 35 -> push_uleb 4 -> body
+                                    true -> emitted_expr
+                    emitted_expr == false
+                        yes ->
+                            st0_head == "wasm_list.push"
+                                yes ->
+                                    toks -> collections.count -> wl_tc
+                                    wl_tc != 3
+                                        yes ->
+                                            lno -> convert.to_str -> lno_s
+                                            "wasm_list.push expects 2 args at line " -> text.append lno_s -> debug.fail
+                                    toks -> collections.at 1 | "" -> wl_a1
+                                    toks -> collections.at 2 | "" -> wl_a2
+                                    loc_map -> collections.get_or wl_a1 0 -> wl_s1
+                                    body -> push_u8 32 -> push_uleb wl_s1 -> push_u8 167 -> push_u8 36 -> push_uleb 1 -> body
+                                    wl_a2 -> is_int_lit -> wl_i2
+                                    wl_i2
+                                        yes ->
+                                            wl_a2 -> convert.to_int | 0 -> wl_v2
+                                            body -> push_u8 66 -> push_sleb wl_v2 -> body
+                                        no ->
+                                            loc_map -> collections.get_or wl_a2 0 -> wl_s2
+                                            body -> push_u8 32 -> push_uleb wl_s2 -> body
+                                    body -> push_u8 36 -> push_uleb 4 -> body
+                                    // header bounds check
+                                    body -> push_u8 35 -> push_uleb 1 -> push_u8 65 -> push_sleb 32768 -> push_u8 73 -> push_u8 35 -> push_uleb 1 -> push_u8 65 -> push_sleb 65512 -> push_u8 75 -> push_u8 114 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+                                    // grow if len >= cap
+                                    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 89 -> push_u8 4 -> push_u8 64 -> body
+                                    // new_cap = cap * 2 (stored in global.3)
+                                    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 8 -> push_u8 66 -> push_sleb 2 -> push_u8 126 -> push_u8 36 -> push_uleb 3 -> body
+                                    // new_d = heap_ptr (global.2); heap_ptr += new_cap * 8
+                                    body -> push_u8 35 -> push_uleb 0 -> push_u8 36 -> push_uleb 2 -> body
+                                    body -> push_u8 35 -> push_uleb 0 -> push_u8 35 -> push_uleb 3 -> push_u8 167 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> push_u8 36 -> push_uleb 0 -> body
+                                    body -> push_u8 35 -> push_uleb 0 -> push_u8 65 -> push_sleb 65536 -> push_u8 75 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+                                    // copy loop: global.5 = 0..len-1
+                                    body -> push_u8 66 -> push_sleb 0 -> push_u8 36 -> push_uleb 5 -> body
+                                    body -> push_u8 2 -> push_u8 64 -> push_u8 3 -> push_u8 64 -> body
+                                    body -> push_u8 35 -> push_uleb 5 -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> push_u8 89 -> push_u8 13 -> push_uleb 1 -> body
+                                    // new_d[i] = old_d[i]
+                                    body -> push_u8 35 -> push_uleb 2 -> push_u8 35 -> push_uleb 5 -> push_u8 167 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> body
+                                    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 16 -> push_u8 167 -> push_u8 35 -> push_uleb 5 -> push_u8 167 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> body
+                                    body -> push_u8 55 -> push_uleb 3 -> push_uleb 0 -> body
+                                    body -> push_u8 35 -> push_uleb 5 -> push_u8 66 -> push_sleb 1 -> push_u8 124 -> push_u8 36 -> push_uleb 5 -> push_u8 12 -> push_uleb 0 -> body
+                                    body -> push_u8 11 -> push_u8 11 -> body
+                                    // update cap and data_ptr
+                                    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 3 -> push_u8 55 -> push_uleb 3 -> push_uleb 8 -> body
+                                    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 2 -> push_u8 173 -> push_u8 55 -> push_uleb 3 -> push_uleb 16 -> body
+                                    body -> push_u8 11 -> body
+                                    // store val at data_ptr + len * 8
+                                    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 16 -> push_u8 167 -> body
+                                    body -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> push_u8 167 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> body
+                                    body -> push_u8 35 -> push_uleb 4 -> push_u8 55 -> push_uleb 3 -> push_uleb 0 -> body
+                                    // len += 1 and yield new len
+                                    body -> push_u8 35 -> push_uleb 1 -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> push_u8 66 -> push_sleb 1 -> push_u8 124 -> push_u8 36 -> push_uleb 5 -> push_u8 35 -> push_uleb 5 -> push_u8 55 -> push_uleb 3 -> push_uleb 0 -> body
+                                    body -> push_u8 35 -> push_uleb 5 -> body
+                                    true -> emitted_expr
+                    emitted_expr == false
+                        yes ->
+                            // Wave 36: wasm_obj.*, wasm_map.*, wasm_gc.*
+                            st0_head -> text.starts_with "wasm_obj." -> w36_is_obj
+                            st0_head -> text.starts_with "wasm_map." -> w36_is_map
+                            st0_head -> text.starts_with "wasm_gc." -> w36_is_gc
+                            w36_is_obj or w36_is_map -> w36_om
+                            w36_om or w36_is_gc -> w36_any
+                            w36_any
+                                yes ->
+                                    toks -> collections.count -> w36_tc
+                                    st0_head == "wasm_obj.new"
+                                        yes ->
+                                            w36_tc != 3
+                                                yes ->
+                                                    "wasm_obj.new expects 2 args" -> debug.fail
+                                            toks -> collections.at 1 | "" -> w36_a1
+                                            toks -> collections.at 2 | "" -> w36_a2
+                                            w36_a1 -> is_int_lit -> w36_i1
+                                            w36_i1
+                                                yes ->
+                                                    w36_a1 -> convert.to_int | 0 -> w36_v1
+                                                no ->
+                                                    loc_map -> collections.get_or w36_a1 0 -> w36_v1
+                                            w36_a2 -> is_int_lit -> w36_i2
+                                            w36_i2
+                                                yes ->
+                                                    w36_a2 -> convert.to_int | 0 -> w36_v2
+                                                no ->
+                                                    loc_map -> collections.get_or w36_a2 0 -> w36_v2
+                                            body -> wm_arg_i64 w36_i1 w36_v1 -> push_u8 36 -> push_uleb 3 -> body
+                                            body -> wm_arg_i64 w36_i2 w36_v2 -> push_u8 36 -> push_uleb 4 -> body
+                                            body -> wm_emit_obj_new -> body
+                                            true -> emitted_expr
+                                    st0_head == "wasm_obj.tag"
+                                        yes ->
+                                            w36_tc != 2
+                                                yes ->
+                                                    "wasm_obj.tag expects 1 arg" -> debug.fail
+                                            toks -> collections.at 1 | "" -> w36_a1
+                                            loc_map -> collections.get_or w36_a1 0 -> w36_s1
+                                            body -> push_u8 32 -> push_uleb w36_s1 -> push_u8 167 -> push_u8 36 -> push_uleb 1 -> body
+                                            body -> wm_emit_obj_tag -> body
+                                            true -> emitted_expr
+                                    st0_head == "wasm_obj.get"
+                                        yes ->
+                                            w36_tc != 3
+                                                yes ->
+                                                    "wasm_obj.get expects 2 args" -> debug.fail
+                                            toks -> collections.at 1 | "" -> w36_a1
+                                            toks -> collections.at 2 | "" -> w36_a2
+                                            loc_map -> collections.get_or w36_a1 0 -> w36_s1
+                                            w36_a2 -> is_int_lit -> w36_i2
+                                            w36_i2
+                                                yes ->
+                                                    w36_a2 -> convert.to_int | 0 -> w36_v2
+                                                no ->
+                                                    loc_map -> collections.get_or w36_a2 0 -> w36_v2
+                                            body -> push_u8 32 -> push_uleb w36_s1 -> push_u8 167 -> push_u8 36 -> push_uleb 1 -> body
+                                            body -> wm_arg_i64 w36_i2 w36_v2 -> push_u8 36 -> push_uleb 3 -> body
+                                            body -> wm_emit_obj_get -> body
+                                            true -> emitted_expr
+                                    st0_head == "wasm_obj.set"
+                                        yes ->
+                                            w36_tc != 4
+                                                yes ->
+                                                    "wasm_obj.set expects 3 args" -> debug.fail
+                                            toks -> collections.at 1 | "" -> w36_a1
+                                            toks -> collections.at 2 | "" -> w36_a2
+                                            toks -> collections.at 3 | "" -> w36_a3
+                                            loc_map -> collections.get_or w36_a1 0 -> w36_s1
+                                            w36_a2 -> is_int_lit -> w36_i2
+                                            w36_i2
+                                                yes ->
+                                                    w36_a2 -> convert.to_int | 0 -> w36_v2
+                                                no ->
+                                                    loc_map -> collections.get_or w36_a2 0 -> w36_v2
+                                            w36_a3 -> is_int_lit -> w36_i3
+                                            w36_i3
+                                                yes ->
+                                                    w36_a3 -> convert.to_int | 0 -> w36_v3
+                                                no ->
+                                                    loc_map -> collections.get_or w36_a3 0 -> w36_v3
+                                            body -> push_u8 32 -> push_uleb w36_s1 -> push_u8 167 -> push_u8 36 -> push_uleb 1 -> body
+                                            body -> wm_arg_i64 w36_i2 w36_v2 -> push_u8 36 -> push_uleb 3 -> body
+                                            body -> wm_arg_i64 w36_i3 w36_v3 -> push_u8 36 -> push_uleb 4 -> body
+                                            body -> wm_emit_obj_set -> body
+                                            true -> emitted_expr
+                                    st0_head == "wasm_obj.eq"
+                                        yes ->
+                                            w36_tc != 3
+                                                yes ->
+                                                    "wasm_obj.eq expects 2 args" -> debug.fail
+                                            toks -> collections.at 1 | "" -> w36_a1
+                                            toks -> collections.at 2 | "" -> w36_a2
+                                            loc_map -> collections.get_or w36_a1 0 -> w36_s1
+                                            loc_map -> collections.get_or w36_a2 0 -> w36_s2
+                                            body -> push_u8 32 -> push_uleb w36_s1 -> push_u8 167 -> push_u8 36 -> push_uleb 1 -> body
+                                            body -> push_u8 32 -> push_uleb w36_s2 -> push_u8 167 -> push_u8 36 -> push_uleb 2 -> body
+                                            body -> wm_emit_obj_eq -> body
+                                            true -> emitted_expr
+                                    st0_head == "wasm_map.new"
+                                        yes ->
+                                            w36_tc != 2
+                                                yes ->
+                                                    "wasm_map.new expects 1 arg" -> debug.fail
+                                            toks -> collections.at 1 | "" -> w36_a1
+                                            w36_a1 -> is_int_lit -> w36_i1
+                                            w36_i1
+                                                yes ->
+                                                    w36_a1 -> convert.to_int | 0 -> w36_v1
+                                                no ->
+                                                    loc_map -> collections.get_or w36_a1 0 -> w36_v1
+                                            body -> wm_arg_i64 w36_i1 w36_v1 -> push_u8 36 -> push_uleb 3 -> body
+                                            body -> wm_emit_map_new -> body
+                                            true -> emitted_expr
+                                    st0_head == "wasm_map.len"
+                                        yes ->
+                                            w36_tc != 2
+                                                yes ->
+                                                    "wasm_map.len expects 1 arg" -> debug.fail
+                                            toks -> collections.at 1 | "" -> w36_a1
+                                            loc_map -> collections.get_or w36_a1 0 -> w36_s1
+                                            body -> push_u8 32 -> push_uleb w36_s1 -> push_u8 167 -> push_u8 36 -> push_uleb 1 -> body
+                                            body -> wm_hdr_chk 1 -> push_u8 35 -> push_uleb 1 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> body
+                                            true -> emitted_expr
+                                    st0_head == "wasm_map.has"
+                                        yes ->
+                                            w36_tc != 3
+                                                yes ->
+                                                    "wasm_map.has expects 2 args" -> debug.fail
+                                            toks -> collections.at 1 | "" -> w36_a1
+                                            toks -> collections.at 2 | "" -> w36_a2
+                                            loc_map -> collections.get_or w36_a1 0 -> w36_s1
+                                            w36_a2 -> is_int_lit -> w36_i2
+                                            w36_i2
+                                                yes ->
+                                                    w36_a2 -> convert.to_int | 0 -> w36_v2
+                                                no ->
+                                                    loc_map -> collections.get_or w36_a2 0 -> w36_v2
+                                            body -> push_u8 32 -> push_uleb w36_s1 -> push_u8 167 -> push_u8 36 -> push_uleb 1 -> body
+                                            body -> wm_arg_i64 w36_i2 w36_v2 -> push_u8 36 -> push_uleb 3 -> body
+                                            body -> wm_emit_map_has -> body
+                                            true -> emitted_expr
+                                    st0_head == "wasm_map.get"
+                                        yes ->
+                                            w36_tc != 3
+                                                yes ->
+                                                    "wasm_map.get expects 2 args" -> debug.fail
+                                            toks -> collections.at 1 | "" -> w36_a1
+                                            toks -> collections.at 2 | "" -> w36_a2
+                                            loc_map -> collections.get_or w36_a1 0 -> w36_s1
+                                            w36_a2 -> is_int_lit -> w36_i2
+                                            w36_i2
+                                                yes ->
+                                                    w36_a2 -> convert.to_int | 0 -> w36_v2
+                                                no ->
+                                                    loc_map -> collections.get_or w36_a2 0 -> w36_v2
+                                            body -> push_u8 32 -> push_uleb w36_s1 -> push_u8 167 -> push_u8 36 -> push_uleb 1 -> body
+                                            body -> wm_arg_i64 w36_i2 w36_v2 -> push_u8 36 -> push_uleb 3 -> body
+                                            body -> wm_emit_map_get -> body
+                                            true -> emitted_expr
+                                    st0_head == "wasm_map.del"
+                                        yes ->
+                                            w36_tc != 3
+                                                yes ->
+                                                    "wasm_map.del expects 2 args" -> debug.fail
+                                            toks -> collections.at 1 | "" -> w36_a1
+                                            toks -> collections.at 2 | "" -> w36_a2
+                                            loc_map -> collections.get_or w36_a1 0 -> w36_s1
+                                            w36_a2 -> is_int_lit -> w36_i2
+                                            w36_i2
+                                                yes ->
+                                                    w36_a2 -> convert.to_int | 0 -> w36_v2
+                                                no ->
+                                                    loc_map -> collections.get_or w36_a2 0 -> w36_v2
+                                            body -> push_u8 32 -> push_uleb w36_s1 -> push_u8 167 -> push_u8 36 -> push_uleb 1 -> body
+                                            body -> wm_arg_i64 w36_i2 w36_v2 -> push_u8 36 -> push_uleb 3 -> body
+                                            body -> wm_emit_map_del -> body
+                                            true -> emitted_expr
+                                    st0_head == "wasm_map.set"
+                                        yes ->
+                                            w36_tc != 4
+                                                yes ->
+                                                    "wasm_map.set expects 3 args" -> debug.fail
+                                            toks -> collections.at 1 | "" -> w36_a1
+                                            toks -> collections.at 2 | "" -> w36_a2
+                                            toks -> collections.at 3 | "" -> w36_a3
+                                            loc_map -> collections.get_or w36_a1 0 -> w36_s1
+                                            w36_a2 -> is_int_lit -> w36_i2
+                                            w36_i2
+                                                yes ->
+                                                    w36_a2 -> convert.to_int | 0 -> w36_v2
+                                                no ->
+                                                    loc_map -> collections.get_or w36_a2 0 -> w36_v2
+                                            w36_a3 -> is_int_lit -> w36_i3
+                                            w36_i3
+                                                yes ->
+                                                    w36_a3 -> convert.to_int | 0 -> w36_v3
+                                                no ->
+                                                    loc_map -> collections.get_or w36_a3 0 -> w36_v3
+                                            body -> push_u8 32 -> push_uleb w36_s1 -> push_u8 167 -> push_u8 36 -> push_uleb 1 -> body
+                                            body -> wm_arg_i64 w36_i2 w36_v2 -> push_u8 36 -> push_uleb 3 -> body
+                                            body -> wm_arg_i64 w36_i3 w36_v3 -> push_u8 36 -> push_uleb 4 -> body
+                                            body -> wm_emit_map_set -> body
+                                            true -> emitted_expr
+                                    st0_head == "wasm_gc.alloc"
+                                        yes ->
+                                            w36_tc != 2
+                                                yes ->
+                                                    "wasm_gc.alloc expects 1 arg" -> debug.fail
+                                            toks -> collections.at 1 | "" -> w36_a1
+                                            w36_a1 -> is_int_lit -> w36_i1
+                                            w36_i1
+                                                yes ->
+                                                    w36_a1 -> convert.to_int | 0 -> w36_v1
+                                                no ->
+                                                    loc_map -> collections.get_or w36_a1 0 -> w36_v1
+                                            body -> wm_arg_i64 w36_i1 w36_v1 -> push_u8 36 -> push_uleb 3 -> body
+                                            body -> wm_emit_gc_alloc -> body
+                                            true -> emitted_expr
+                                    st0_head == "wasm_gc.root_push"
+                                        yes ->
+                                            w36_tc != 2
+                                                yes ->
+                                                    "wasm_gc.root_push expects 1 arg" -> debug.fail
+                                            toks -> collections.at 1 | "" -> w36_a1
+                                            loc_map -> collections.get_or w36_a1 0 -> w36_s1
+                                            body -> push_u8 35 -> push_uleb 7 -> push_u8 65 -> push_sleb 1024 -> push_u8 79 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+                                            body -> push_u8 65 -> push_sleb 16384 -> push_u8 35 -> push_uleb 7 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> push_u8 32 -> push_uleb w36_s1 -> push_u8 55 -> push_uleb 3 -> push_uleb 0 -> body
+                                            body -> push_u8 35 -> push_uleb 7 -> push_u8 65 -> push_sleb 1 -> push_u8 106 -> push_u8 36 -> push_uleb 7 -> body
+                                            body -> push_u8 35 -> push_uleb 7 -> push_u8 173 -> body
+                                            true -> emitted_expr
+                                    st0_head == "wasm_gc.root_pop"
+                                        yes ->
+                                            body -> push_u8 35 -> push_uleb 7 -> push_u8 65 -> push_sleb 0 -> push_u8 70 -> push_u8 4 -> push_u8 64 -> push_u8 0 -> push_u8 11 -> body
+                                            body -> push_u8 35 -> push_uleb 7 -> push_u8 65 -> push_sleb 1 -> push_u8 107 -> push_u8 36 -> push_uleb 7 -> body
+                                            body -> push_u8 65 -> push_sleb 16384 -> push_u8 35 -> push_uleb 7 -> push_u8 65 -> push_sleb 8 -> push_u8 108 -> push_u8 106 -> push_u8 41 -> push_uleb 3 -> push_uleb 0 -> body
+                                            true -> emitted_expr
+                                    st0_head == "wasm_gc.collect"
+                                        yes ->
+                                            body -> wm_emit_gc_collect -> body
+                                            true -> emitted_expr
+                                    st0_head == "wasm_gc.live"
+                                        yes ->
+                                            body -> push_u8 35 -> push_uleb 9 -> body
+                                            true -> emitted_expr
+                                    st0_head == "wasm_gc.heap_used"
+                                        yes ->
+                                            body -> push_u8 35 -> push_uleb 0 -> push_u8 65 -> push_sleb 32768 -> push_u8 107 -> push_u8 173 -> body
+                                            true -> emitted_expr
+                                    st0_head == "wasm_gc.free_count"
+                                        yes ->
+                                            body -> wm_emit_gc_free_count -> body
+                                            true -> emitted_expr
+                                    st0_head == "wasm_gc.load"
+                                        yes ->
+                                            w36_tc != 3
+                                                yes ->
+                                                    "wasm_gc.load expects 2 args" -> debug.fail
+                                            toks -> collections.at 1 | "" -> w36_a1
+                                            toks -> collections.at 2 | "" -> w36_a2
+                                            loc_map -> collections.get_or w36_a1 0 -> w36_s1
+                                            w36_a2 -> is_int_lit -> w36_i2
+                                            w36_i2
+                                                yes ->
+                                                    w36_a2 -> convert.to_int | 0 -> w36_v2
+                                                no ->
+                                                    loc_map -> collections.get_or w36_a2 0 -> w36_v2
+                                            body -> push_u8 32 -> push_uleb w36_s1 -> push_u8 167 -> push_u8 65 -> push_sleb 32 -> push_u8 107 -> push_u8 36 -> push_uleb 1 -> body
+                                            body -> wm_arg_i64 w36_i2 w36_v2 -> push_u8 36 -> push_uleb 3 -> body
+                                            body -> wm_emit_gc_load -> body
+                                            true -> emitted_expr
+                                    st0_head == "wasm_gc.store"
+                                        yes ->
+                                            w36_tc != 4
+                                                yes ->
+                                                    "wasm_gc.store expects 3 args" -> debug.fail
+                                            toks -> collections.at 1 | "" -> w36_a1
+                                            toks -> collections.at 2 | "" -> w36_a2
+                                            toks -> collections.at 3 | "" -> w36_a3
+                                            loc_map -> collections.get_or w36_a1 0 -> w36_s1
+                                            w36_a2 -> is_int_lit -> w36_i2
+                                            w36_i2
+                                                yes ->
+                                                    w36_a2 -> convert.to_int | 0 -> w36_v2
+                                                no ->
+                                                    loc_map -> collections.get_or w36_a2 0 -> w36_v2
+                                            w36_a3 -> is_int_lit -> w36_i3
+                                            w36_i3
+                                                yes ->
+                                                    w36_a3 -> convert.to_int | 0 -> w36_v3
+                                                no ->
+                                                    loc_map -> collections.get_or w36_a3 0 -> w36_v3
+                                            body -> push_u8 32 -> push_uleb w36_s1 -> push_u8 167 -> push_u8 65 -> push_sleb 32 -> push_u8 107 -> push_u8 36 -> push_uleb 1 -> body
+                                            body -> wm_arg_i64 w36_i2 w36_v2 -> push_u8 36 -> push_uleb 3 -> body
+                                            body -> wm_arg_i64 w36_i3 w36_v3 -> push_u8 36 -> push_uleb 4 -> body
+                                            body -> wm_emit_gc_store -> body
+                                            true -> emitted_expr
+                    emitted_expr == false
+                        yes ->
+                            // Direct user function call: fn arg1 arg2 ...
+                            fn_idx_map -> collections.contains_key st0_head -> st0_fn
+                            st0_fn
+                                yes ->
+                                    fn_idx_map -> collections.get_or st0_head 0 -> cal_fi
+                                    cal_fi + 4 -> cal_wi
+                                    1 -> set ai
+                                    toks -> collections.count -> tlen
+                                    loop tlen
+                                        ai >= tlen
+                                            yes ->
+                                                stop
+                                        toks -> collections.at ai | "" -> atok
+                                        atok -> is_int_lit -> ai_int
+                                        ai_int
+                                            yes ->
+                                                atok -> convert.to_int | 0 -> av
+                                                body -> push_u8 66 -> push_sleb av -> body
+                                            no ->
+                                                loc_map -> collections.get_or atok 0 -> aslot
+                                                body -> push_u8 32 -> push_uleb aslot -> body
+                                        ai + 1 -> ai
+                                    body -> push_u8 16 -> push_uleb cal_wi -> body
+                                    true -> emitted_expr
+                                no ->
+                                    lno -> convert.to_str -> lno_s
+                                    "unsupported wasm expression at line " -> text.append lno_s -> text.append ": " -> text.append st0 -> debug.fail
+
+            // Apply remaining pipeline stages (1..scnt-1)
+            1 -> set si
+            loop scnt
+                si >= scnt
+                    yes ->
+                        stop
+                stages -> collections.at si | "" -> text.trim -> st
+                st == "io.show"
+                    yes ->
+                        s0_is_str
+                            yes ->
+                                body -> push_u8 65 -> push_sleb s0_str_ptr -> body
+                                body -> push_u8 65 -> push_sleb s0_str_len -> body
+                                body -> push_u8 16 -> push_uleb 1 -> body
+                            no ->
+                                body -> push_u8 16 -> push_uleb 0 -> body
+                        si + 1 -> si
+                        next
+                st == "wasm_f64.print"
+                    yes ->
+                        body -> push_u8 16 -> push_uleb 3 -> body
+                        si + 1 -> si
+                        next
+                st == "back"
+                    yes ->
+                        body -> push_u8 15 -> body
+                        si + 1 -> si
+                        next
+                // Capability-denied stage check
+                st -> text.split " " -> st_toks
+                st_toks -> collections.at 0 | "" -> st_head
+                st_head -> is_cap_denied_call -> st_denied
+                st_denied
+                    yes ->
+                        s0_is_str == false
+                            yes ->
+                                body -> push_u8 26 -> body
+                        st_head -> text.bytes -> dbs
+                        dbs -> collections.count -> dlen
+                        data_off -> set dptr
+                        data_bytes -> push_bytes dbs -> data_bytes
+                        data_off + dlen -> data_off
+                        body -> push_u8 65 -> push_sleb dptr -> body
+                        body -> push_u8 65 -> push_sleb dlen -> body
+                        body -> push_u8 16 -> push_uleb 2 -> body
+                        body -> push_u8 172 -> body
+                        body -> push_u8 15 -> body
+                        si + 1 -> si
+                        next
+                // Piped user function call: `x -> fn y`
+                fn_idx_map -> collections.contains_key st_head -> st_is_fn
+                st_is_fn
+                    yes ->
+                        fn_idx_map -> collections.get_or st_head 0 -> cal_fi
+                        cal_fi + 4 -> cal_wi
+                        1 -> set ai
+                        st_toks -> collections.count -> stlen
+                        loop stlen
+                            ai >= stlen
+                                yes ->
+                                    stop
+                            st_toks -> collections.at ai | "" -> atok
+                            atok -> is_int_lit -> ai_int
+                            ai_int
+                                yes ->
+                                    atok -> convert.to_int | 0 -> av
+                                    body -> push_u8 66 -> push_sleb av -> body
+                                no ->
+                                    loc_map -> collections.get_or atok 0 -> aslot
+                                    body -> push_u8 32 -> push_uleb aslot -> body
+                            ai + 1 -> ai
+                        body -> push_u8 16 -> push_uleb cal_wi -> body
+                        si + 1 -> si
+                        next
+                // Store into local: `set name` or `name`
+                st -> text.starts_with "set " -> is_set
+                is_set
+                    yes ->
+                        st -> text.remove 0 | "" -> s1
+                        s1 -> text.remove 0 | "" -> s2
+                        s2 -> text.remove 0 | "" -> s3
+                        s3 -> text.remove 0 | "" -> s4
+                        s4 -> text.trim -> dst_name
+                    no ->
+                        st -> set dst_name
+                s0_is_str
+                    yes ->
+                        loc_is_str -> collections.put dst_name 1 -> loc_is_str
+                        str_ptr_map -> collections.put dst_name s0_str_ptr -> str_ptr_map
+                        str_len_map -> collections.put dst_name s0_str_len -> str_len_map
+                        loc_map -> collections.contains_key dst_name -> hd
+                        hd == false
+                            yes ->
+                                loc_map -> collections.put dst_name next_loc -> loc_map
+                                next_loc + 1 -> next_loc
+                    no ->
+                        loc_map -> collections.contains_key dst_name -> hd
+                        hd == false
+                            yes ->
+                                loc_map -> collections.put dst_name next_loc -> loc_map
+                                next_loc + 1 -> next_loc
+                        loc_map -> collections.get_or dst_name 0 -> dslot
+                        body -> push_u8 33 -> push_uleb dslot -> body
+                si + 1 -> si
+
+            cur_l + 1 -> cur_l
+
+        // Close any remaining open frames at end of function
+        loop true
+            frame_kinds -> collections.count -> fcnt
+            fcnt == 0
+                yes ->
+                    stop
+            fcnt - 1 -> ftop
+            frame_kinds -> collections.at ftop | 0 -> fk
+            fk == 1
+                yes ->
+                    body -> push_u8 11 -> body
+                no ->
+                    frame_ctrs -> collections.at ftop | 0 -> cslot
+                    body -> push_u8 32 -> push_uleb cslot -> body
+                    body -> push_u8 66 -> push_sleb 1 -> body
+                    body -> push_u8 125 -> body
+                    body -> push_u8 34 -> push_uleb cslot -> body
+                    body -> push_u8 66 -> push_sleb 0 -> body
+                    body -> push_u8 85 -> body
+                    body -> push_u8 13 -> push_uleb 0 -> body
+                    body -> push_u8 11 -> body
+                    body -> push_u8 11 -> body
+            frame_kinds -> collections.take ftop | [] -> frame_kinds
+            frame_indents -> collections.take ftop | [] -> frame_indents
+            frame_ctrs -> collections.take ftop | [] -> frame_ctrs
+
+        // Default return value: 0 (i64)
+        body -> push_u8 66 -> push_sleb 0 -> body
+        // Function end
+        body -> push_u8 11 -> body
+
+        // Encode local declarations (next_loc - n_params) of type i64 (0x7e)
+        next_loc - n_params -> n_extra
+        empty_bytes -> fbuf
+        n_extra > 0
+            yes ->
+                fbuf -> push_uleb 1 -> fbuf
+                fbuf -> push_uleb n_extra -> fbuf
+                fbuf -> push_u8 126 -> fbuf
+            no ->
+                fbuf -> push_uleb 0 -> fbuf
+        fbuf -> push_bytes body -> fbuf
+        fbuf -> collections.count -> fsize
+        code_sec_body -> push_uleb fsize -> code_sec_body
+        code_sec_body -> push_bytes fbuf -> code_sec_body
+
+        fi + 1 -> fi
+
+    // Build Type section (Section 1):
+    //   0: (i64) -> ()
+    //   1: (i32, i32) -> ()
+    //   2: (i32, i32) -> (i32)
+    //   3..: user function types (pc i64 params) -> (i64)
+    empty_bytes -> ty_pay
+    3 + n_funcs -> n_types
+    ty_pay -> push_uleb n_types -> ty_pay
+    // Type 0: (i64) -> ()
+    ty_pay -> push_u8 96 -> push_uleb 1 -> push_u8 126 -> push_uleb 0 -> ty_pay
+    // Type 1: (i32, i32) -> ()
+    ty_pay -> push_u8 96 -> push_uleb 2 -> push_u8 127 -> push_u8 127 -> push_uleb 0 -> ty_pay
+    // Type 2: (i32, i32) -> (i32)
+    ty_pay -> push_u8 96 -> push_uleb 2 -> push_u8 127 -> push_u8 127 -> push_uleb 1 -> push_u8 127 -> ty_pay
+    0 -> set fi
+    loop n_funcs
+        fn_pcounts -> collections.at fi | 0 -> pc
+        ty_pay -> push_u8 96 -> push_uleb pc -> ty_pay
+        loop pc
+            ty_pay -> push_u8 126 -> ty_pay
+        ty_pay -> push_uleb 1 -> push_u8 126 -> ty_pay
+        fi + 1 -> fi
+
+    // Import section (Section 2): 4 host imports
+    empty_bytes -> imp_pay
+    imp_pay -> push_uleb 4 -> imp_pay
+    imp_pay -> push_str_vec "env" -> push_str_vec "print_i64" -> push_u8 0 -> push_uleb 0 -> imp_pay
+    imp_pay -> push_str_vec "env" -> push_str_vec "print_str" -> push_u8 0 -> push_uleb 1 -> imp_pay
+    imp_pay -> push_str_vec "env" -> push_str_vec "unsupported_cap" -> push_u8 0 -> push_uleb 2 -> imp_pay
+    imp_pay -> push_str_vec "env" -> push_str_vec "print_f64" -> push_u8 0 -> push_uleb 0 -> imp_pay
+
+    // Function section (Section 3): type indices 3..3+n_funcs-1
+    empty_bytes -> fn_pay
+    fn_pay -> push_uleb n_funcs -> fn_pay
+    0 -> set fi
+    loop n_funcs
+        3 + fi -> ti
+        fn_pay -> push_uleb ti -> fn_pay
+        fi + 1 -> fi
+
+    // Memory section (Section 5): 1 memory, min 1 page (64 KiB)
+    empty_bytes -> mem_pay
+    mem_pay -> push_uleb 1 -> push_u8 0 -> push_uleb 1 -> mem_pay
+
+    // Global section (Section 6): heap_ptr (g0), scratch (g1..g2:i32, g3..g5:i64), GC (g6..g8:i32, g9:i64), extra scratch (g10:i32, g11:i64)
+    empty_bytes -> glob_pay
+    glob_pay -> push_uleb 12 -> glob_pay
+    glob_pay -> push_u8 127 -> push_u8 1 -> push_u8 65 -> push_sleb 32768 -> push_u8 11 -> glob_pay
+    glob_pay -> push_u8 127 -> push_u8 1 -> push_u8 65 -> push_sleb 0 -> push_u8 11 -> glob_pay
+    glob_pay -> push_u8 127 -> push_u8 1 -> push_u8 65 -> push_sleb 0 -> push_u8 11 -> glob_pay
+    glob_pay -> push_u8 126 -> push_u8 1 -> push_u8 66 -> push_sleb 0 -> push_u8 11 -> glob_pay
+    glob_pay -> push_u8 126 -> push_u8 1 -> push_u8 66 -> push_sleb 0 -> push_u8 11 -> glob_pay
+    glob_pay -> push_u8 126 -> push_u8 1 -> push_u8 66 -> push_sleb 0 -> push_u8 11 -> glob_pay
+    glob_pay -> push_u8 127 -> push_u8 1 -> push_u8 65 -> push_sleb 0 -> push_u8 11 -> glob_pay
+    glob_pay -> push_u8 127 -> push_u8 1 -> push_u8 65 -> push_sleb 0 -> push_u8 11 -> glob_pay
+    glob_pay -> push_u8 127 -> push_u8 1 -> push_u8 65 -> push_sleb 0 -> push_u8 11 -> glob_pay
+    glob_pay -> push_u8 126 -> push_u8 1 -> push_u8 66 -> push_sleb 0 -> push_u8 11 -> glob_pay
+    glob_pay -> push_u8 127 -> push_u8 1 -> push_u8 65 -> push_sleb 0 -> push_u8 11 -> glob_pay
+    glob_pay -> push_u8 126 -> push_u8 1 -> push_u8 66 -> push_sleb 0 -> push_u8 11 -> glob_pay
+
+    // Export section (Section 7): "memory" + "main"
+    empty_bytes -> exp_pay
+    exp_pay -> push_uleb 2 -> exp_pay
+    exp_pay -> push_str_vec "memory" -> push_u8 2 -> push_uleb 0 -> exp_pay
+    4 + main_fidx -> main_wi
+    exp_pay -> push_str_vec "main" -> push_u8 0 -> push_uleb main_wi -> exp_pay
+
+    // Data section (Section 11): active segment at mem 0 offset 16 (if non-empty)
+    empty_bytes -> dat_pay
+    data_bytes -> collections.count -> dlen
+    dlen > 0
+        yes ->
+            dat_pay -> push_uleb 1 -> push_u8 0 -> push_u8 65 -> push_sleb 16 -> push_u8 11 -> dat_pay
+            dat_pay -> push_uleb dlen -> push_bytes data_bytes -> dat_pay
+        no ->
+            dat_pay -> push_uleb 0 -> dat_pay
+
+    // Assemble final WASM v1 module
+    empty_bytes -> wasm
+    wasm -> push_u8 0 -> push_u8 97 -> push_u8 115 -> push_u8 109 -> wasm
+    wasm -> push_u8 1 -> push_u8 0 -> push_u8 0 -> push_u8 0 -> wasm
+    1 -> wrap_section ty_pay -> sec_ty
+    2 -> wrap_section imp_pay -> sec_imp
+    3 -> wrap_section fn_pay -> sec_fn
+    5 -> wrap_section mem_pay -> sec_mem
+    6 -> wrap_section glob_pay -> sec_glob
+    7 -> wrap_section exp_pay -> sec_exp
+    10 -> wrap_section code_sec_body -> sec_code
+    wasm -> push_bytes sec_ty -> wasm
+    wasm -> push_bytes sec_imp -> wasm
+    wasm -> push_bytes sec_fn -> wasm
+    wasm -> push_bytes sec_mem -> wasm
+    wasm -> push_bytes sec_glob -> wasm
+    wasm -> push_bytes sec_exp -> wasm
+    wasm -> push_bytes sec_code -> wasm
+    dlen > 0
+        yes ->
+            11 -> wrap_section dat_pay -> sec_dat
+            wasm -> push_bytes sec_dat -> wasm
+    wasm -> back
+
+@main
+    sys.args -> args
+    args -> collections.count -> argc
+    argc != 2
+        yes ->
+            "usage: flow_wasm <in.flow> <out.wasm>" -> debug.fail
+    args -> collections.at 0 | "" -> in_path
+    args -> collections.at 1 | "" -> out_path
+    in_path -> fs.read -> rres
+    rres -> result.is_ok -> rok
+    rok == false
+        yes ->
+            "failed to read source: " -> text.append in_path -> debug.fail
+    rres -> result.unwrap -> src
+    src -> emit_wasm_module -> wasm
+    wasm -> fs.write_bytes out_path -> wres
+    wres -> result.is_ok -> wok
+    wok == false
+        yes ->
+            "failed to write wasm output: " -> text.append out_path -> debug.fail
+    wasm -> collections.count -> wlen
+    wlen -> convert.to_str -> wlen_s
+    "built wasm v1 " -> text.append out_path -> text.append " (" -> text.append wlen_s -> text.append " bytes)" -> io.show

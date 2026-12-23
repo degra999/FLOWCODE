@@ -1,0 +1,10 @@
+use collections
+use io
+
+@main
+    [4, 7, 7, 9] -> collections.find 7 | 0 -> found
+    [4, 7, 7, 9] -> collections.index_of 7 | 99 -> position
+    [4, 7, 7, 9] -> collections.find 8 | 0 -> missing
+    found -> io.show
+    position -> io.show
+    missing -> io.show

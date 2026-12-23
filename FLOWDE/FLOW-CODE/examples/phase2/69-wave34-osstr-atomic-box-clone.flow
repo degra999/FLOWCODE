@@ -1,0 +1,183 @@
+use os_str
+use atomic
+use box
+use mem
+use collections
+use result
+use debug
+use io
+
+@main
+    // 1) os_str (#212): valid ASCII, non-UTF-8 raw bytes, overlong/surrogate rejection, interior NUL rejection
+    "/tmp" -> os_str.from_string -> osr1
+    osr1 -> result.is_ok -> ook1
+    ook1 == false
+        yes ->
+            "os_str.from_string failed" -> debug.fail
+    osr1 -> result.unwrap -> os1
+    os1 -> os_str.validate -> ov1
+    ov1 == false
+        yes ->
+            "os1 validate failed" -> debug.fail
+    os1 -> os_str.is_abs -> oa1
+    oa1 == false
+        yes ->
+            "/tmp should be absolute" -> debug.fail
+    os1 -> os_str.is_utf8 -> ou1
+    ou1 == false
+        yes ->
+            "/tmp should be valid UTF-8" -> debug.fail
+    os1 -> os_str.exists -> oe1
+    oe1 == false
+        yes ->
+            "/tmp should exist" -> debug.fail
+
+    // Non-UTF-8 raw OS bytes (0xFF, 0xFE) are valid OsStr but NOT UTF-8
+    [255, 254, 65] -> os_str.from_bytes -> osr2
+    osr2 -> result.is_ok -> ook2
+    ook2 == false
+        yes ->
+            "raw non-UTF-8 os_str.from_bytes failed" -> debug.fail
+    osr2 -> result.unwrap -> os2
+    os2 -> os_str.is_abs -> oa2
+    oa2
+        yes ->
+            "non-slash os2 must not be abs" -> debug.fail
+    os2 -> os_str.is_utf8 -> ou2
+    ou2
+        yes ->
+            "0xFF 0xFE must fail is_utf8" -> debug.fail
+
+    // Valid multi-byte UTF-8: e-acute (0xC3 0xA9) and rocket (0xF0 0x9F 0x9A 0x80)
+    [195, 169, 240, 159, 154, 128] -> os_str.is_utf8 -> ou_ok
+    ou_ok == false
+        yes ->
+            "valid multi-byte UTF-8 rejected" -> debug.fail
+
+    // Overlong 2-byte UTF-8 (0xC0 0xAF) and UTF-16 surrogate (0xED 0xA0 0x80) must fail
+    [192, 175] -> os_str.is_utf8 -> ou_over
+    ou_over
+        yes ->
+            "overlong UTF-8 must fail" -> debug.fail
+    [237, 160, 128] -> os_str.is_utf8 -> ou_surr
+    ou_surr
+        yes ->
+            "surrogate UTF-8 must fail" -> debug.fail
+
+    // Invalid os_str: empty, interior NUL, byte out of range
+    [] -> os_str.validate -> ov_e
+    ov_e
+        yes ->
+            "empty os_str must fail validate" -> debug.fail
+    [65, 0, 66] -> os_str.from_bytes -> os_nul
+    os_nul -> result.is_err -> onul_err
+    onul_err == false
+        yes ->
+            "interior NUL must fail os_str.from_bytes" -> debug.fail
+    [256] -> os_str.validate -> ov_hi
+    ov_hi
+        yes ->
+            "byte 256 must fail os_str.validate" -> debug.fail
+
+    // Non-existent absolute path returns false
+    "/__flowcode_missing_wave34__" -> os_str.from_string -> osr_m
+    osr_m -> result.unwrap -> osm
+    osm -> os_str.exists -> oem
+    oem
+        yes ->
+            "missing path must return false" -> debug.fail
+
+    // 2) atomic (#169): hardware lock xadd / lock cmpxchg / mfence
+    10 -> atomic.new -> at
+    at -> atomic.load -> av0
+    av0 != 10
+        yes ->
+            "atomic.load initial mismatch" -> debug.fail
+    at -> atomic.fetch_add 5 -> old_add
+    old_add != 10
+        yes ->
+            "atomic.fetch_add old mismatch" -> debug.fail
+    at -> atomic.fetch_sub 3 -> old_sub
+    old_sub != 15
+        yes ->
+            "atomic.fetch_sub old mismatch" -> debug.fail
+    at -> atomic.load -> av1
+    av1 != 12
+        yes ->
+            "atomic.load after add/sub mismatch" -> debug.fail
+    at -> atomic.cas 99 42 -> cas_miss
+    cas_miss
+        yes ->
+            "atomic.cas wrong expected must return false" -> debug.fail
+    at -> atomic.cas 12 42 -> cas_hit
+    cas_hit == false
+        yes ->
+            "atomic.cas matching expected must return true" -> debug.fail
+    at -> atomic.load -> av2
+    av2 != 42
+        yes ->
+            "atomic.load after cas mismatch" -> debug.fail
+    at -> atomic.store 77 -> st_ret
+    st_ret != 77
+        yes ->
+            "atomic.store return mismatch" -> debug.fail
+    at -> atomic.load -> av3
+    av3 != 77
+        yes ->
+            "atomic.load after store mismatch" -> debug.fail
+
+    // 3) box (#157): owned single-slot heap cell
+    123 -> box.new -> bx
+    bx -> box.is_valid -> bxv
+    bxv == false
+        yes ->
+            "box.is_valid should be true" -> debug.fail
+    bx -> box.get -> bg0
+    bg0 != 123
+        yes ->
+            "box.get initial mismatch" -> debug.fail
+    bx -> box.set 456 -> bs0
+    bs0 != 456
+        yes ->
+            "box.set return mismatch" -> debug.fail
+    bx -> box.get -> bg1
+    bg1 != 456
+        yes ->
+            "box.get updated mismatch" -> debug.fail
+    0 -> box.is_valid -> bxn
+    bxn
+        yes ->
+            "box.is_valid(0) must be false" -> debug.fail
+
+    // 4) mem.clone_str & mem.clone_list (#148): explicit deep copies
+    "flow-clone" -> mem.clone_str -> s_cp
+    s_cp != "flow-clone"
+        yes ->
+            "mem.clone_str mismatch" -> debug.fail
+    [1, 2, 3, 4] -> l_src
+    l_src -> mem.clone_list -> l_cp
+    l_cp -> collections.count -> lcn
+    lcn != 4
+        yes ->
+            "mem.clone_list count mismatch" -> debug.fail
+    l_cp -> collections.at 2 | 0 -> lc2
+    lc2 != 3
+        yes ->
+            "mem.clone_list elem mismatch" -> debug.fail
+    l_cp -> collections.at 3 | 0 -> lc3
+    lc3 != 4
+        yes ->
+            "mem.clone_list last elem mismatch" -> debug.fail
+
+    // Mutate cloned list header/storage independence via append
+    l_cp -> collections.add 99 -> l_cp2
+    l_src -> collections.count -> lsn
+    l_cp2 -> collections.count -> lcn2
+    lsn != 4
+        yes ->
+            "clone mutated source len" -> debug.fail
+    lcn2 != 5
+        yes ->
+            "cloned list add failed" -> debug.fail
+
+    "WAVE34_OK" -> io.show

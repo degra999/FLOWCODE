@@ -1,0 +1,35 @@
+use io
+
+@main
+    wasm_gc.alloc 4 -> a
+    wasm_gc.store a 0 111 -> _
+    wasm_gc.store a 3 444 -> _
+    wasm_gc.root_push a -> _
+
+    wasm_gc.alloc 4 -> b
+    wasm_gc.store b 0 222 -> _
+
+    wasm_gc.alloc 4 -> c
+    wasm_gc.store c 0 333 -> _
+
+    wasm_gc.live -> io.show
+    wasm_gc.heap_used -> hu1
+    wasm_gc.collect -> io.show
+    wasm_gc.free_count -> io.show
+    wasm_gc.load a 0 -> io.show
+    wasm_gc.load a 3 -> io.show
+
+    // Reallocate 2 blocks: must reuse freed blocks without growing heap_ptr!
+    wasm_gc.alloc 4 -> d
+    wasm_gc.store d 1 777 -> _
+    wasm_gc.alloc 4 -> e
+    wasm_gc.store e 2 888 -> _
+    wasm_gc.heap_used -> hu2
+    hu1 == hu2 -> io.show
+    wasm_gc.free_count -> io.show
+    wasm_gc.live -> io.show
+    wasm_gc.load d 1 -> io.show
+    wasm_gc.load e 2 -> io.show
+    wasm_gc.root_pop -> _
+    wasm_gc.collect -> io.show
+    "WASM_W36_GC_OK" -> io.show

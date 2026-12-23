@@ -1,0 +1,28 @@
+use collections
+use io
+@main
+    collections.set_new -> collections.set_add 3 -> collections.set_add 1 -> collections.set_add 1 -> numbers
+    numbers -> io.show
+    numbers -> collections.set_contains 1 -> io.show
+    numbers -> collections.set_contains 2 -> io.show
+    numbers -> collections.set_remove 1 -> remaining
+    remaining -> io.show
+    numbers -> collections.set_remove 9 -> io.show
+
+    collections.set_new -> collections.set_add 2 -> collections.set_add 3 -> other
+    numbers -> collections.set_union other -> combined
+    combined -> io.show
+    numbers -> collections.set_intersection other -> io.show
+    numbers -> collections.set_difference other -> io.show
+
+    numbers -> loop value
+        value -> io.show
+
+    collections.set_new -> collections.set_add "z" -> collections.set_add "a" -> words
+    words -> io.show
+    words -> collections.set_values -> loop word
+        word -> io.show
+
+    numbers -> collections.clear -> io.show
+    numbers -> collections.count -> io.show
+    collections.set_new -> collections.count -> io.show

@@ -1,0 +1,46 @@
+@no_std
+@kernel
+
+// Phase 7D.1 & 7D.2 verification fixture:
+// Zero-padding @packed struct layout assertions + extra x86-64 hardware intrinsics.
+@packed struct IdtGate64 {
+    offset_lo:u16
+    selector:u16
+    ist:u8
+    type_attr:u8
+    offset_mid:u16
+    offset_hi:u32
+    reserved:u32
+}
+
+@packed struct PageFrameHdr {
+    flags:u8
+    tag:u8[7]
+    phys_base:usize
+    ref_count:u32
+    next_idx:u32
+}
+
+assert_size IdtGate64 16
+assert_offset IdtGate64 offset_lo 0
+assert_offset IdtGate64 selector 2
+assert_offset IdtGate64 ist 4
+assert_offset IdtGate64 type_attr 5
+assert_offset IdtGate64 offset_mid 6
+assert_offset IdtGate64 offset_hi 8
+assert_offset IdtGate64 reserved 12
+
+assert_size PageFrameHdr 24
+assert_offset PageFrameHdr flags 0
+assert_offset PageFrameHdr tag 1
+assert_offset PageFrameHdr phys_base 8
+assert_offset PageFrameHdr ref_count 16
+assert_offset PageFrameHdr next_idx 20
+
+cpu.cr3_read
+cpu.cr3_write
+cpu.rdmsr 0xC0000080
+cpu.wrmsr 0xC0000080
+cpu.swapgs
+cpu.sysretq
+cpu.ret

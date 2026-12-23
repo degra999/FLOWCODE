@@ -1,0 +1,11 @@
+use debug
+use io
+
+#Task
+    title:string
+    score:int
+
+@main
+    Task "first\nitem" 12 -> task
+    task -> debug.format -> io.show
+    [task, Task "second" 8] -> debug.format -> io.show

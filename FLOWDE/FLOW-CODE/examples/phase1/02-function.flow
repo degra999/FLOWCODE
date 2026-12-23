@@ -1,0 +1,8 @@
+use io
+
+@add left:int right:int
+    left + right -> back
+
+@main
+    add 2 3 -> total
+    total -> io.show

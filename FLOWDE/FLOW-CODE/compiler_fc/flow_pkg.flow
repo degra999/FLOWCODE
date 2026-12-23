@@ -1,0 +1,1126 @@
+// Pure-FlowCode Deterministic Package Tool `flow_pkg` (`FLPK` v1).
+// Builds, inspects, verifies, and safely unpacks `.flowpkg` archives with
+// zero timestamps, zero absolute build paths, per-file FNV-1a64 checksums,
+// and full-archive FNV-1a64 integrity verification.
+//
+// Usage:
+//   flow_pkg pack <dir> -o <out.flowpkg> --name <name> --version <M.m.p> [--target <t>] [--entry <p>] [--caps <n>]
+//   flow_pkg inspect <pkg.flowpkg>
+//   flow_pkg verify <pkg.flowpkg>
+//   flow_pkg unpack <pkg.flowpkg> <out_dir>
+//   flow_pkg sha256 <file>
+
+use io
+use fs
+use text
+use collections
+use convert
+use math
+use sys
+use result
+use option
+use debug
+
+@empty_ints
+    [0] -> collections.remove_last -> back
+
+@empty_strs
+    [""] -> collections.remove_last -> back
+
+@push_u16 buf:list<int> v:int
+    v -> math.bit_and 255 -> b0
+    v -> math.shr_u 8 -> s1
+    s1 -> math.bit_and 255 -> b1
+    buf -> collections.add b0 -> buf
+    buf -> collections.add b1 -> back
+
+@push_u32 buf:list<int> v:int
+    v -> math.bit_and 255 -> b0
+    v -> math.shr_u 8 -> s1
+    s1 -> math.bit_and 255 -> b1
+    v -> math.shr_u 16 -> s2
+    s2 -> math.bit_and 255 -> b2
+    v -> math.shr_u 24 -> s3
+    s3 -> math.bit_and 255 -> b3
+    buf -> collections.add b0 -> buf
+    buf -> collections.add b1 -> buf
+    buf -> collections.add b2 -> buf
+    buf -> collections.add b3 -> back
+
+@push_u64 buf:list<int> v:int
+    v -> set cur
+    0 -> set i
+    loop 8
+        cur -> math.bit_and 255 -> b
+        buf -> collections.add b -> buf
+        cur -> math.shr_u 8 -> cur
+        i + 1 -> i
+    buf -> back
+
+@push_str buf:list<int> s:string
+    s -> text.bytes -> bs
+    bs -> collections.count -> blen
+    buf -> push_u32 blen -> buf
+    0 -> set i
+    loop blen
+        bs -> collections.at i | 0 -> b
+        buf -> collections.add b -> buf
+        i + 1 -> i
+    buf -> back
+
+@read_u8 data:list<int> off:int
+    data -> collections.at off | 0 -> back
+
+@read_u16 data:list<int> off:int
+    read_u8 data off -> b0
+    off + 1 -> o1
+    read_u8 data o1 -> b1
+    b1 * 256 -> p1
+    b0 + p1 -> back
+
+@read_u32 data:list<int> off:int
+    read_u8 data off -> b0
+    off + 1 -> o1
+    read_u8 data o1 -> b1
+    off + 2 -> o2
+    read_u8 data o2 -> b2
+    off + 3 -> o3
+    read_u8 data o3 -> b3
+    b1 * 256 -> p1
+    b2 * 65536 -> p2
+    b3 * 16777216 -> p3
+    b0 + p1 -> t1
+    t1 + p2 -> t2
+    t2 + p3 -> back
+
+@read_u64_bytes data:list<int> off:int
+    empty_ints -> set out
+    0 -> set i
+    loop 8
+        off + i -> idx
+        read_u8 data idx -> b
+        out -> collections.add b -> out
+        i + 1 -> i
+    out -> back
+
+@u64_to_bytes v:int
+    empty_ints -> set out
+    v -> set cur
+    0 -> set i
+    loop 8
+        cur -> math.bit_and 255 -> b
+        out -> collections.add b -> out
+        cur -> math.shr_u 8 -> cur
+        i + 1 -> i
+    out -> back
+
+@bytes_eq a:list<int> b:list<int>
+    a -> collections.count -> na
+    b -> collections.count -> nb
+    na != nb
+        yes ->
+            false -> back
+    true -> set ok
+    0 -> set i
+    loop na
+        a -> collections.at i | 0 -> va
+        b -> collections.at i | 0 -> vb
+        va != vb
+            yes ->
+                false -> ok
+        i + 1 -> i
+    ok -> back
+
+@fnv1a64_slice data:list<int> start:int len:int
+    0 - 3750763034362895579 -> set h
+    1099511628211 -> prime
+    0 -> set i
+    loop len
+        start + i -> idx
+        data -> collections.at idx | 0 -> b
+        h -> math.bit_xor b -> h
+        h -> math.wrapping_mul prime -> h
+        i + 1 -> i
+    h -> back
+
+@slice_bytes data:list<int> start:int len:int
+    empty_ints -> set out
+    0 -> set i
+    loop len
+        start + i -> idx
+        read_u8 data idx -> b
+        out -> collections.add b -> out
+        i + 1 -> i
+    out -> back
+
+@ascii_table
+    ["", "", "", "", "", "", "", "", "", "\t", "\n", "", "", "\r", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", " ", "!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", "+", ",", "-", ".", "/", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", ";", "<", "=", ">", "?", "@", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "[", "\\", "]", "^", "_", "`", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "{", "|", "}", "~", ""] -> back
+
+@bytes_to_str_ascii bs:list<int>
+    ascii_table -> tbl
+    bs -> collections.count -> len
+    "" -> set out
+    0 -> set i
+    loop len
+        bs -> collections.at i | 0 -> b
+        b >= 0 -> b_lo
+        b < 128 -> b_hi
+        b_lo and b_hi
+            yes ->
+                tbl -> collections.at b | "" -> ch
+                out -> text.append ch -> out
+            no ->
+                "invalid non-ASCII byte in package string" -> debug.fail
+        i + 1 -> i
+    out -> back
+
+@is_safe_rel_path rel:string
+    rel -> text.is_empty -> emp
+    emp
+        yes ->
+            false -> back
+    rel -> text.starts_with "/" -> abs_p
+    abs_p
+        yes ->
+            false -> back
+    rel -> text.split "/" -> parts
+    parts -> collections.count -> pn
+    true -> set ok
+    0 -> set i
+    loop pn
+        parts -> collections.at i | "" -> seg
+        seg == ".."
+            yes ->
+                false -> ok
+        seg == "."
+            yes ->
+                false -> ok
+        seg -> text.is_empty -> s_emp
+        s_emp
+            yes ->
+                false -> ok
+        i + 1 -> i
+    ok -> back
+
+@validate_semver ver:string
+    ver -> text.split "." -> parts
+    parts -> collections.count -> pn
+    pn != 3
+        yes ->
+            "version must follow MAJOR.MINOR.PATCH: " -> text.append ver -> debug.fail
+    0 -> set i
+    loop 3
+        parts -> collections.at i | "" -> p
+        p -> convert.to_int -> pr
+        pr -> result.is_ok -> pok
+        pok == false
+            yes ->
+                "invalid numeric semver component in: " -> text.append ver -> debug.fail
+        pr -> result.unwrap -> pv
+        pv < 0
+            yes ->
+                "semver component must be non-negative: " -> text.append ver -> debug.fail
+        i + 1 -> i
+
+@collect_rel_files root:string rel_prefix:string out:list<string>
+    rel_prefix -> text.is_empty -> is_root
+    is_root
+        yes ->
+            root -> dir_path
+        no ->
+            root -> fs.join rel_prefix -> dir_path
+    dir_path -> fs.read_dir -> rres
+    rres -> result.is_ok -> rok
+    rok == false
+        yes ->
+            "failed to read directory: " -> text.append dir_path -> debug.fail
+    rres -> result.unwrap -> entries
+    entries -> collections.count -> ec
+    0 -> set i
+    loop ec
+        entries -> collections.at i | "" -> ent
+        is_root
+            yes ->
+                ent -> rel
+            no ->
+                rel_prefix -> text.append "/" -> text.append ent -> rel
+        root -> fs.join rel -> full_p
+        full_p -> fs.is_dir | false -> is_d
+        is_d
+            yes ->
+                collect_rel_files root rel out -> out
+            no ->
+                full_p -> fs.is_file | false -> is_f
+                is_f
+                    yes ->
+                        out -> collections.add rel -> out
+        i + 1 -> i
+    out -> back
+
+@hex_byte b:int
+    "0123456789abcdef" -> text.split "" -> digits
+    b -> math.shr_u 4 -> hi
+    hi -> math.bit_and 15 -> hi
+    b -> math.bit_and 15 -> lo
+    digits -> collections.at hi | "0" -> dh
+    digits -> collections.at lo | "0" -> dl
+    dh -> text.append dl -> back
+
+@u64_bytes_hex bs:list<int>
+    "" -> set out
+    7 -> set i
+    loop 8
+        bs -> collections.at i | 0 -> b
+        b -> hex_byte -> hb
+        out -> text.append hb -> out
+        i - 1 -> i
+    out -> back
+
+@usage
+    "usage: flow_pkg pack <dir> -o <out.flowpkg> --name <name> --version <M.m.p> [--target <t>] [--entry <p>] [--caps <n>] [--interface-only] | inspect <pkg> [--pubkey <pub> | --trust <db>] [--verifier <bin>] | verify <pkg> [--pubkey <pub> | --trust <db>] [--verifier <bin>] | unpack <pkg> <out_dir> [--pubkey <pub> | --trust <db>] [--verifier <bin>] | sha256 <file>" -> debug.fail
+
+@u32 x:int
+    x -> math.bit_and 4294967295 -> back
+
+@rotr32 x:int n:int mul:int
+    x -> math.shr_u n -> hi
+    x * mul -> lo_raw
+    lo_raw -> math.bit_and 4294967295 -> lo
+    hi -> math.bit_xor lo -> back
+
+@sha256_k
+    [1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298] -> back
+
+@push_u32_be buf:list<int> v:int
+    v -> math.shr_u 24 -> s3
+    s3 -> math.bit_and 255 -> b3
+    v -> math.shr_u 16 -> s2
+    s2 -> math.bit_and 255 -> b2
+    v -> math.shr_u 8 -> s1
+    s1 -> math.bit_and 255 -> b1
+    v -> math.bit_and 255 -> b0
+    buf -> collections.add b3 -> buf
+    buf -> collections.add b2 -> buf
+    buf -> collections.add b1 -> buf
+    buf -> collections.add b0 -> back
+
+@bytes_to_hex bs:list<int>
+    bs -> collections.count -> bn
+    "" -> set out
+    0 -> set i
+    loop bn
+        bs -> collections.at i | 0 -> b
+        b -> hex_byte -> hb
+        out -> text.append hb -> out
+        i + 1 -> i
+    out -> back
+
+@sha256_bytes data:list<int>
+    sha256_k -> ks
+    data -> collections.count -> orig_len
+    // Copy and apply FIPS 180-4 padding: 0x80, zero bytes to 56 mod 64, 64-bit big-endian bit length
+    empty_ints -> set msg
+    0 -> set i
+    loop orig_len
+        data -> collections.at i | 0 -> bv
+        msg -> collections.add bv -> msg
+        i + 1 -> i
+    msg -> collections.add 128 -> msg
+    msg -> collections.count -> mlen
+    mlen % 64 -> rem
+    56 - rem -> pad
+    pad < 0
+        yes ->
+            pad + 64 -> pad
+    loop pad
+        msg -> collections.add 0 -> msg
+    orig_len * 8 -> bit_len
+    bit_len -> math.shr_u 32 -> bit_hi
+    bit_len -> u32 -> bit_lo
+    msg -> push_u32_be bit_hi -> msg
+    msg -> push_u32_be bit_lo -> msg
+
+    1779033703 -> set h0
+    3144134277 -> set h1
+    1013904242 -> set h2
+    2773480762 -> set h3
+    1359893119 -> set h4
+    2600822924 -> set h5
+    528734635 -> set h6
+    1541459225 -> set h7
+
+    msg -> collections.count -> total
+    total / 64 -> nblocks
+    0 -> set bi
+    loop nblocks
+        bi * 64 -> base
+        empty_ints -> set w
+        0 -> set wi
+        loop 16
+            base + wi * 4 -> wo
+            msg -> collections.at wo | 0 -> b0
+            wo + 1 -> wo1
+            msg -> collections.at wo1 | 0 -> b1
+            wo + 2 -> wo2
+            msg -> collections.at wo2 | 0 -> b2
+            wo + 3 -> wo3
+            msg -> collections.at wo3 | 0 -> b3
+            b0 * 16777216 -> p0
+            b1 * 65536 -> p1
+            b2 * 256 -> p2
+            p0 + p1 -> t01
+            t01 + p2 -> t012
+            t012 + b3 -> word
+            w -> collections.add word -> w
+            wi + 1 -> wi
+        16 -> set wi
+        loop 48
+            wi - 15 -> i15
+            w -> collections.at i15 | 0 -> w15
+            rotr32 w15 7 33554432 -> r7
+            rotr32 w15 18 16384 -> r18
+            w15 -> math.shr_u 3 -> sh3
+            r7 -> math.bit_xor r18 -> s0t
+            s0t -> math.bit_xor sh3 -> s0
+
+            wi - 2 -> i2
+            w -> collections.at i2 | 0 -> w2
+            rotr32 w2 17 32768 -> r17
+            rotr32 w2 19 8192 -> r19
+            w2 -> math.shr_u 10 -> sh10
+            r17 -> math.bit_xor r19 -> s1t
+            s1t -> math.bit_xor sh10 -> s1
+
+            wi - 16 -> i16
+            w -> collections.at i16 | 0 -> w16
+            wi - 7 -> i7
+            w -> collections.at i7 | 0 -> w7
+            w16 + s0 -> nw1
+            nw1 + w7 -> nw2
+            nw2 + s1 -> nw3
+            nw3 -> u32 -> nw
+            w -> collections.add nw -> w
+            wi + 1 -> wi
+
+        h0 -> set a
+        h1 -> set b
+        h2 -> set c
+        h3 -> set d
+        h4 -> set e
+        h5 -> set f
+        h6 -> set g
+        h7 -> set h
+        0 -> set ri
+        loop 64
+            rotr32 e 6 67108864 -> er6
+            rotr32 e 11 2097152 -> er11
+            rotr32 e 25 128 -> er25
+            er6 -> math.bit_xor er11 -> bs1t
+            bs1t -> math.bit_xor er25 -> bs1
+
+            e -> math.bit_and f -> ef
+            e -> math.bit_xor 4294967295 -> not_e
+            not_e -> math.bit_and g -> neg
+            ef -> math.bit_xor neg -> ch
+
+            ks -> collections.at ri | 0 -> kv
+            w -> collections.at ri | 0 -> wv
+            h + bs1 -> t1a
+            t1a + ch -> t1b
+            t1b + kv -> t1c
+            t1c + wv -> t1d
+            t1d -> u32 -> t1
+
+            rotr32 a 2 1073741824 -> ar2
+            rotr32 a 13 524288 -> ar13
+            rotr32 a 22 1024 -> ar22
+            ar2 -> math.bit_xor ar13 -> bs0t
+            bs0t -> math.bit_xor ar22 -> bs0
+
+            a -> math.bit_and b -> ab
+            a -> math.bit_and c -> ac
+            b -> math.bit_and c -> bc
+            ab -> math.bit_xor ac -> majt
+            majt -> math.bit_xor bc -> maj
+            bs0 + maj -> t2a
+            t2a -> u32 -> t2
+
+            g -> h
+            f -> g
+            e -> f
+            d + t1 -> ne
+            ne -> u32 -> e
+            c -> d
+            b -> c
+            a -> b
+            t1 + t2 -> na
+            na -> u32 -> a
+            ri + 1 -> ri
+
+        h0 + a -> nh0
+        nh0 -> u32 -> h0
+        h1 + b -> nh1
+        nh1 -> u32 -> h1
+        h2 + c -> nh2
+        nh2 -> u32 -> h2
+        h3 + d -> nh3
+        nh3 -> u32 -> h3
+        h4 + e -> nh4
+        nh4 -> u32 -> h4
+        h5 + f -> nh5
+        nh5 -> u32 -> h5
+        h6 + g -> nh6
+        nh6 -> u32 -> h6
+        h7 + h -> nh7
+        nh7 -> u32 -> h7
+        bi + 1 -> bi
+
+    empty_ints -> set digest
+    digest -> push_u32_be h0 -> digest
+    digest -> push_u32_be h1 -> digest
+    digest -> push_u32_be h2 -> digest
+    digest -> push_u32_be h3 -> digest
+    digest -> push_u32_be h4 -> digest
+    digest -> push_u32_be h5 -> digest
+    digest -> push_u32_be h6 -> digest
+    digest -> push_u32_be h7 -> digest
+    digest -> back
+
+@sha256_hex data:list<int>
+    data -> sha256_bytes -> bytes_to_hex -> back
+
+@caps_within req:int allowed:int
+    1 -> set bit
+    loop 24
+        req / bit -> r_sh
+        r_sh % 2 -> r_bit
+        allowed / bit -> a_sh
+        a_sh % 2 -> a_bit
+        r_bit == 1 -> r_on
+        a_bit == 0 -> a_off
+        r_on and a_off
+            yes ->
+                false -> back
+        bit * 2 -> bit
+    true -> back
+
+@check_flowc_caps data:list<int> start:int len:int allowed_caps:int rel:string
+    len >= 12
+        yes ->
+            read_u8 data start -> fm0
+            start + 1 -> s1
+            read_u8 data s1 -> fm1
+            start + 2 -> s2
+            read_u8 data s2 -> fm2
+            start + 3 -> s3
+            read_u8 data s3 -> fm3
+            fm0 == 70 -> ok_f0
+            fm1 == 76 -> ok_f1
+            fm2 == 87 -> ok_f2
+            fm3 == 67 -> ok_f3
+            ok_f0 and ok_f1 -> ok_f01
+            ok_f2 and ok_f3 -> ok_f23
+            ok_f01 and ok_f23
+                yes ->
+                    start + 8 -> c_off
+                    read_u32 data c_off -> req_caps
+                    caps_within req_caps allowed_caps -> c_ok
+                    c_ok == false
+                        yes ->
+                            req_caps -> convert.to_str -> rcs
+                            allowed_caps -> convert.to_str -> pcs
+                            "capability denied: " -> text.append rel -> text.append " requires caps=" -> text.append rcs -> text.append " exceeding package caps=" -> text.append pcs -> debug.fail
+
+@cmd_pack args:list<string>
+    args -> collections.count -> argc
+    argc < 2
+        yes ->
+            usage
+    args -> collections.at 1 | "" -> src_dir
+    "" -> set out_path
+    "" -> set pkg_name
+    "" -> set pkg_ver
+    "portable-bytecode" -> set pkg_target
+    "main.flow" -> set pkg_entry
+    0 -> set pkg_caps
+    false -> set iface_only
+    2 -> set i
+    argc - 2 -> rem
+    loop rem
+        i < argc
+            yes ->
+                args -> collections.at i | "" -> a
+                a == "-o"
+                    yes ->
+                        i + 1 -> i
+                        i >= argc
+                            yes ->
+                                usage
+                        args -> collections.at i | "" -> out_path
+                    no ->
+                        a == "--name"
+                            yes ->
+                                i + 1 -> i
+                                i >= argc
+                                    yes ->
+                                        usage
+                                args -> collections.at i | "" -> pkg_name
+                            no ->
+                                a == "--version"
+                                    yes ->
+                                        i + 1 -> i
+                                        i >= argc
+                                            yes ->
+                                                usage
+                                        args -> collections.at i | "" -> pkg_ver
+                                    no ->
+                                        a == "--target"
+                                            yes ->
+                                                i + 1 -> i
+                                                i >= argc
+                                                    yes ->
+                                                        usage
+                                                args -> collections.at i | "" -> pkg_target
+                                            no ->
+                                                a == "--entry"
+                                                    yes ->
+                                                        i + 1 -> i
+                                                        i >= argc
+                                                            yes ->
+                                                                usage
+                                                        args -> collections.at i | "" -> pkg_entry
+                                                    no ->
+                                                        a == "--caps"
+                                                            yes ->
+                                                                i + 1 -> i
+                                                                i >= argc
+                                                                    yes ->
+                                                                        usage
+                                                                args -> collections.at i | "" -> cs
+                                                                cs -> convert.to_int -> cr
+                                                                cr -> result.is_ok -> cok
+                                                                cok == false
+                                                                    yes ->
+                                                                        "invalid --caps integer: " -> text.append cs -> debug.fail
+                                                                cr -> result.unwrap -> pkg_caps
+                                                            no ->
+                                                                a == "--interface-only"
+                                                                    yes ->
+                                                                        true -> iface_only
+                                                                    no ->
+                                                                        usage
+                i + 1 -> i
+    out_path -> text.is_empty -> m_out
+    pkg_name -> text.is_empty -> m_name
+    pkg_ver -> text.is_empty -> m_ver
+    m_out or m_name -> m1
+    m1 or m_ver
+        yes ->
+            usage
+    pkg_ver -> validate_semver
+    pkg_entry -> is_safe_rel_path -> e_safe
+    e_safe == false
+        yes ->
+            "unsafe entry path: " -> text.append pkg_entry -> debug.fail
+    src_dir -> fs.is_dir | false -> ok_dir
+    ok_dir == false
+        yes ->
+            "package source directory not found: " -> text.append src_dir -> debug.fail
+    empty_strs -> set files
+    collect_rel_files src_dir "" files -> files
+    iface_only
+        yes ->
+            empty_strs -> set filtered_files
+            files -> collections.count -> raw_fcnt
+            0 -> set rfi
+            loop raw_fcnt
+                files -> collections.at rfi | "" -> rrel
+                rrel -> text.ends_with ".flow" -> is_flow_src
+                is_flow_src == false
+                    yes ->
+                        filtered_files -> collections.add rrel -> filtered_files
+                rfi + 1 -> rfi
+            filtered_files -> files
+    files -> collections.sort -> files
+    files -> collections.count -> fcnt
+    fcnt == 0
+        yes ->
+            "cannot pack empty directory: " -> text.append src_dir -> debug.fail
+
+    empty_ints -> set buf
+    // Magic "FLPK"
+    buf -> collections.add 70 -> buf
+    buf -> collections.add 76 -> buf
+    buf -> collections.add 80 -> buf
+    buf -> collections.add 75 -> buf
+    // PKG_FORMAT_VERSION=2 (embedded SHA-256 + crypto-agile sig slot), ABI_VERSION=1, artifact_format_version=1
+    buf -> push_u16 2 -> buf
+    buf -> push_u16 1 -> buf
+    buf -> push_u16 1 -> buf
+    buf -> push_u32 pkg_caps -> buf
+    buf -> push_str pkg_name -> buf
+    buf -> push_str pkg_ver -> buf
+    buf -> push_str pkg_target -> buf
+    buf -> push_str pkg_entry -> buf
+    buf -> push_u32 fcnt -> buf
+    0 -> set fi
+    loop fcnt
+        files -> collections.at fi | "" -> rel
+        src_dir -> fs.join rel -> full_p
+        full_p -> fs.read_bytes -> br
+        br -> result.is_ok -> bok
+        bok == false
+            yes ->
+                "failed to read file: " -> text.append full_p -> debug.fail
+        br -> result.unwrap -> fbytes
+        fbytes -> collections.count -> flen
+        check_flowc_caps fbytes 0 flen pkg_caps rel
+        fnv1a64_slice fbytes 0 flen -> fsum
+        buf -> push_str rel -> buf
+        buf -> push_u64 fsum -> buf
+        buf -> push_u32 flen -> buf
+        0 -> set bi
+        loop flen
+            fbytes -> collections.at bi | 0 -> bv
+            buf -> collections.add bv -> buf
+            bi + 1 -> bi
+        fi + 1 -> fi
+    // v2 Security Trailer: hash_alg_id=1 (SHA-256), digest_len=32, sha256[32],
+    // crypto-agile sig slot: sig_alg_id=0 (unsigned; reserved: 1=Ed25519, 2=Hybrid ML-DSA, 3=Hybrid SLH-DSA),
+    // key_id_len=0, sig_len=0.
+    buf -> sha256_bytes -> pkg_sha
+    buf -> push_u16 1 -> buf
+    buf -> push_u16 32 -> buf
+    0 -> set di
+    loop 32
+        pkg_sha -> collections.at di | 0 -> db
+        buf -> collections.add db -> buf
+        di + 1 -> di
+    buf -> push_u16 0 -> buf
+    buf -> push_u16 0 -> buf
+    buf -> push_u32 0 -> buf
+    buf -> collections.count -> plen
+    fnv1a64_slice buf 0 plen -> psum
+    buf -> push_u64 psum -> buf
+    buf -> fs.write_bytes out_path -> wr
+    wr -> result.is_ok -> wok
+    wok == false
+        yes ->
+            "failed to write package: " -> text.append out_path -> debug.fail
+    buf -> collections.count -> tot_len
+    tot_len -> convert.to_str -> tot_s
+    fcnt -> convert.to_str -> fcnt_s
+    "packed " -> text.append pkg_name -> text.append " " -> text.append pkg_ver -> text.append " -> " -> text.append out_path -> text.append " (" -> text.append fcnt_s -> text.append " files, " -> text.append tot_s -> text.append " bytes)" -> io.show
+
+@resolve_verifier explicit_v:string
+    explicit_v -> text.is_empty -> ex_empty
+    ex_empty == false
+        yes ->
+            explicit_v -> fs.is_file | false -> ex_ok
+            ex_ok == false
+                yes ->
+                    "FLPK verifier binary not found: " -> text.append explicit_v -> debug.fail
+            explicit_v -> back
+    "FLOW-CODE/tools/flpk_crypto/flowpkg_ed25519" -> p1
+    p1 -> fs.is_file | false -> p1_ok
+    p1_ok
+        yes ->
+            p1 -> back
+    "tools/flpk_crypto/flowpkg_ed25519" -> p2
+    p2 -> fs.is_file | false -> p2_ok
+    p2_ok
+        yes ->
+            p2 -> back
+    "FLPK signature verifier not found (pass --verifier <path> or build tools/flpk_crypto/flowpkg_ed25519)" -> debug.fail
+    "" -> back
+
+@run_sig_verifier pkg_path:string pub_path:string trust_path:string verifier_override:string
+    pub_path -> text.is_empty -> no_pub
+    trust_path -> text.is_empty -> no_trust
+    no_pub and no_trust
+        yes ->
+            "FLPK v2 package is signed: pass --pubkey <pub.bin> or --trust <trust.db> to verify" -> debug.fail
+    resolve_verifier verifier_override -> vbin
+    no_pub == false
+        yes ->
+            [vbin, "verify", pkg_path, pub_path] -> cmd
+            "VERIFY_OK" -> exp_tok
+        no ->
+            [vbin, "verify-trust", pkg_path, trust_path] -> cmd
+            "TRUST_VERIFY_OK" -> exp_tok
+    cmd -> sys.run_timeout 5000 -> result.unwrap -> out
+    out.status -> ost
+    out.stdout -> oout
+    out.stderr -> oerr
+    ost != 0
+        yes ->
+            oerr -> text.trim -> verr
+            verr -> text.is_empty -> v_emp
+            v_emp
+                yes ->
+                    oout -> text.trim -> verr
+            "FLPK signature verification rejected: " -> text.append verr -> debug.fail
+    oout -> text.contains exp_tok -> tok_ok
+    tok_ok == false
+        yes ->
+            "FLPK signature verifier did not return expected confirmation" -> debug.fail
+    oout -> text.trim -> back
+
+@load_and_verify pkg_path:string do_print:bool do_unpack:bool out_dir:string pub_path:string trust_path:string verifier_override:string
+    pkg_path -> fs.read_bytes -> rres
+    rres -> result.is_ok -> rok
+    rok == false
+        yes ->
+            "failed to read package: " -> text.append pkg_path -> debug.fail
+    rres -> result.unwrap -> data
+    data -> collections.count -> total
+    total < 22
+        yes ->
+            "invalid package: file too small" -> debug.fail
+    read_u8 data 0 -> m0
+    read_u8 data 1 -> m1
+    read_u8 data 2 -> m2
+    read_u8 data 3 -> m3
+    m0 != 70 -> bad0
+    m1 != 76 -> bad1
+    m2 != 80 -> bad2
+    m3 != 75 -> bad3
+    bad0 or bad1 -> bm1
+    bad2 or bad3 -> bm2
+    bm1 or bm2
+        yes ->
+            "invalid package: bad magic (expected FLPK)" -> debug.fail
+    read_u16 data 4 -> fmt_v
+    read_u16 data 6 -> abi_v
+    read_u16 data 8 -> art_v
+    read_u32 data 10 -> caps
+    fmt_v == 1 -> is_v1
+    fmt_v == 2 -> is_v2
+    is_v1 or is_v2 -> v_ok
+    v_ok == false
+        yes ->
+            "invalid package: unsupported format version" -> debug.fail
+    abi_v != 1
+        yes ->
+            "package ABI mismatch: expected v1" -> debug.fail
+    total - 8 -> payload_len
+    read_u64_bytes data payload_len -> stored_sum
+    fnv1a64_slice data 0 payload_len -> calc_sum
+    calc_sum -> u64_to_bytes -> calc_bytes
+    bytes_eq stored_sum calc_bytes -> sum_ok
+    sum_ok == false
+        yes ->
+            "package checksum mismatch (corrupted or modified)" -> debug.fail
+
+    pub_path -> text.is_empty -> no_pub_flag
+    trust_path -> text.is_empty -> no_trust_flag
+    no_pub_flag and no_trust_flag -> no_sig_req
+    no_sig_req == false -> sig_required
+
+    payload_len -> set body_len
+    "" -> set v2_sha_hex
+    0 -> set sig_alg
+    "" -> set sig_status
+    is_v2
+        yes ->
+            payload_len < 58
+                yes ->
+                    "invalid FLPK v2 package: truncated security trailer" -> debug.fail
+            false -> set matched_trailer
+            // Case 1: unsigned FLPK v2 (44-byte trailer, sig_alg=0, kid_len=0, sig_len=0)
+            payload_len - 44 -> u_blen
+            read_u16 data u_blen -> u_halg
+            u_blen + 2 -> u_dlo
+            read_u16 data u_dlo -> u_dlen
+            u_blen + 36 -> u_sa_off
+            read_u16 data u_sa_off -> u_sa
+            u_blen + 38 -> u_kl_off
+            read_u16 data u_kl_off -> u_kl
+            u_blen + 40 -> u_sl_off
+            read_u32 data u_sl_off -> u_sl
+            u_halg == 1 -> uh1
+            u_dlen == 32 -> ud1
+            u_sa == 0 -> us1
+            u_kl == 0 -> uk1
+            u_sl == 0 -> usl1
+            uh1 and ud1 -> u_hd
+            us1 and uk1 -> u_sk
+            u_sk and usl1 -> u_skl
+            u_hd and u_skl -> is_unsigned_v2
+            is_unsigned_v2
+                yes ->
+                    sig_required
+                        yes ->
+                            "signature required: FLPK v2 package is unsigned (sig_alg_id=0)" -> debug.fail
+                    u_blen -> body_len
+                    0 -> sig_alg
+                    "unsigned (sig_alg_id=0; reserved 1=Ed25519, 2=Hybrid ML-DSA, 3=Hybrid SLH-DSA)" -> sig_status
+                    true -> matched_trailer
+            // Case 2: signed Ed25519 FLPK v2 (44 + 8 + 64 = 116-byte trailer, sig_alg=1)
+            matched_trailer == false -> try_ed25519
+            try_ed25519
+                yes ->
+                    payload_len >= 130 -> enough_ed
+                    enough_ed
+                        yes ->
+                            payload_len - 116 -> e_blen
+                            read_u16 data e_blen -> e_halg
+                            e_blen + 2 -> e_dlo
+                            read_u16 data e_dlo -> e_dlen
+                            e_blen + 36 -> e_sa_off
+                            read_u16 data e_sa_off -> e_sa
+                            e_blen + 38 -> e_kl_off
+                            read_u16 data e_kl_off -> e_kl
+                            e_blen + 40 -> e_sl_off
+                            read_u32 data e_sl_off -> e_sl
+                            e_halg == 1 -> eh1
+                            e_dlen == 32 -> ed1
+                            e_sa == 1 -> es1
+                            e_kl == 8 -> ek1
+                            e_sl == 64 -> esl1
+                            eh1 and ed1 -> e_hd
+                            es1 and ek1 -> e_sk
+                            e_sk and esl1 -> e_skl
+                            e_hd and e_skl -> is_ed25519_v2
+                            is_ed25519_v2
+                                yes ->
+                                    run_sig_verifier pkg_path pub_path trust_path verifier_override -> vmsg
+                                    e_blen -> body_len
+                                    1 -> sig_alg
+                                    "verified Ed25519 (" -> text.append vmsg -> text.append ")" -> sig_status
+                                    true -> matched_trailer
+            matched_trailer == false
+                yes ->
+                    // Reject unsigned slot tampering or delegate unknown signed trailer (e.g. PQC) only if key/trust passed
+                    sig_required
+                        yes ->
+                            run_sig_verifier pkg_path pub_path trust_path verifier_override -> vmsg
+                            "verified via helper (" -> text.append vmsg -> text.append ")" -> sig_status
+                            u_blen -> body_len
+                            true -> matched_trailer
+                    matched_trailer == false
+                        yes ->
+                            u_sa == 2
+                                yes ->
+                                    "FLPK v2 signature algorithm id=2 (Hybrid Ed25519+ML-DSA): pass --pubkey/--trust and audited PQC verifier" -> debug.fail
+                            u_sa == 3
+                                yes ->
+                                    "FLPK v2 signature algorithm id=3 (Hybrid Ed25519+SLH-DSA): pass --pubkey/--trust and audited PQC verifier" -> debug.fail
+                            "invalid or signed FLPK v2 package: pass --pubkey <pub.bin> or --trust <trust.db> to verify signature" -> debug.fail
+            body_len + 4 -> dg_off
+            slice_bytes data dg_off 32 -> stored_dig
+            slice_bytes data 0 body_len -> body_bytes
+            body_bytes -> sha256_bytes -> calc_dig
+            bytes_eq stored_dig calc_dig -> dig_ok
+            dig_ok == false
+                yes ->
+                    "package SHA-256 digest mismatch (tampered)" -> debug.fail
+            stored_dig -> bytes_to_hex -> v2_sha_hex
+
+    14 -> set off
+    read_u32 data off -> name_len
+    off + 4 -> off
+    slice_bytes data off name_len -> name_bs
+    off + name_len -> off
+    name_bs -> bytes_to_str_ascii -> pkg_name
+
+    read_u32 data off -> ver_len
+    off + 4 -> off
+    slice_bytes data off ver_len -> ver_bs
+    off + ver_len -> off
+    ver_bs -> bytes_to_str_ascii -> pkg_ver
+
+    read_u32 data off -> tgt_len
+    off + 4 -> off
+    slice_bytes data off tgt_len -> tgt_bs
+    off + tgt_len -> off
+    tgt_bs -> bytes_to_str_ascii -> pkg_target
+
+    read_u32 data off -> ent_len
+    off + 4 -> off
+    slice_bytes data off ent_len -> ent_bs
+    off + ent_len -> off
+    ent_bs -> bytes_to_str_ascii -> pkg_entry
+
+    read_u32 data off -> fcnt
+    off + 4 -> off
+
+    do_print
+        yes ->
+            "name: " -> text.append pkg_name -> io.show
+            "version: " -> text.append pkg_ver -> io.show
+            "target: " -> text.append pkg_target -> io.show
+            "entry: " -> text.append pkg_entry -> io.show
+            fmt_v -> convert.to_str -> fvs
+            abi_v -> convert.to_str -> avs
+            art_v -> convert.to_str -> rvs
+            caps -> convert.to_str -> cs
+            "format: FLPK v" -> text.append fvs -> text.append " (ABI v" -> text.append avs -> text.append ", artifact v" -> text.append rvs -> text.append ", caps=" -> text.append cs -> text.append ")" -> io.show
+            stored_sum -> u64_bytes_hex -> shx
+            "checksum: ok (" -> text.append shx -> text.append ")" -> io.show
+            is_v2
+                yes ->
+                    "digest: sha256 ok (" -> text.append v2_sha_hex -> text.append ")" -> io.show
+                    "signature: " -> text.append sig_status -> io.show
+            data -> sha256_hex -> dhex
+            "sha256: " -> text.append dhex -> io.show
+            fcnt -> convert.to_str -> fcs
+            "files: " -> text.append fcs -> io.show
+
+    do_unpack
+        yes ->
+            out_dir -> fs.create_dir_all -> md
+            md -> result.is_ok -> md_ok
+            md_ok == false
+                yes ->
+                    "failed to create output directory: " -> text.append out_dir -> debug.fail
+
+    0 -> set fi
+    loop fcnt
+        read_u32 data off -> rp_len
+        off + 4 -> off
+        slice_bytes data off rp_len -> rp_bs
+        off + rp_len -> off
+        rp_bs -> bytes_to_str_ascii -> rel
+        rel -> is_safe_rel_path -> rsafe
+        rsafe == false
+            yes ->
+                "invalid package: unsafe path entry " -> text.append rel -> debug.fail
+        read_u64_bytes data off -> fsum_stored
+        off + 8 -> off
+        read_u32 data off -> flen
+        off + 4 -> off
+        off + flen -> fend
+        fend > body_len
+            yes ->
+                "invalid package: truncated file payload" -> debug.fail
+        fnv1a64_slice data off flen -> fsum_calc
+        fsum_calc -> u64_to_bytes -> fsum_bytes
+        bytes_eq fsum_stored fsum_bytes -> fsum_ok
+        fsum_ok == false
+            yes ->
+                "checksum mismatch for package file: " -> text.append rel -> debug.fail
+        check_flowc_caps data off flen caps rel
+        do_print
+            yes ->
+                flen -> convert.to_str -> fls
+                fsum_stored -> u64_bytes_hex -> fhx
+                "  " -> text.append rel -> text.append " (" -> text.append fls -> text.append " B, " -> text.append fhx -> text.append ")" -> io.show
+        do_unpack
+            yes ->
+                out_dir -> fs.join rel -> dst_p
+                dst_p -> fs.parent -> par_opt
+                par_opt -> option.is_some -> has_par
+                has_par
+                    yes ->
+                        par_opt -> option.unwrap -> par_dir
+                        par_dir -> fs.create_dir_all -> pmd
+                slice_bytes data off flen -> fdata
+                fdata -> fs.write_bytes dst_p -> fw
+                fw -> result.is_ok -> fw_ok
+                fw_ok == false
+                    yes ->
+                        "failed to extract file: " -> text.append dst_p -> debug.fail
+        off + flen -> off
+        fi + 1 -> fi
+
+    off != body_len
+        yes ->
+            "invalid package: trailing unexpected bytes" -> debug.fail
+
+    do_print == false -> np
+    do_unpack == false -> nu
+    np and nu
+        yes ->
+            fcnt -> convert.to_str -> fcs
+            "verify ok: " -> text.append pkg_path -> text.append " (" -> text.append fcs -> text.append " files)" -> io.show
+    do_unpack
+        yes ->
+            fcnt -> convert.to_str -> fcs
+            "unpacked " -> text.append fcs -> text.append " files -> " -> text.append out_dir -> io.show
+
+@parse_and_verify args:list<string> start_idx:int pkg_p:string do_print:bool do_unpack:bool out_dir:string
+    "" -> set pub_p
+    "" -> set trust_p
+    "" -> set ver_p
+    args -> collections.count -> argc
+    start_idx -> set i
+    loop argc
+        i >= argc
+            yes ->
+                stop
+        args -> collections.at i | "" -> a
+        a == "--pubkey"
+            yes ->
+                i + 1 -> i
+                i >= argc
+                    yes ->
+                        usage
+                args -> collections.at i | "" -> pub_p
+            no ->
+                a == "--trust"
+                    yes ->
+                        i + 1 -> i
+                        i >= argc
+                            yes ->
+                                usage
+                        args -> collections.at i | "" -> trust_p
+                    no ->
+                        a == "--verifier"
+                            yes ->
+                                i + 1 -> i
+                                i >= argc
+                                    yes ->
+                                        usage
+                                args -> collections.at i | "" -> ver_p
+                            no ->
+                                usage
+        i + 1 -> i
+    load_and_verify pkg_p do_print do_unpack out_dir pub_p trust_p ver_p
+
+@main
+    sys.args -> args
+    args -> collections.count -> argc
+    argc < 2
+        yes ->
+            usage
+    args -> collections.at 0 | "" -> cmd
+    cmd == "pack"
+        yes ->
+            cmd_pack args
+        no ->
+            cmd == "inspect"
+                yes ->
+                    args -> collections.at 1 | "" -> pkg_p
+                    parse_and_verify args 2 pkg_p true false ""
+                no ->
+                    cmd == "verify"
+                        yes ->
+                            args -> collections.at 1 | "" -> pkg_p
+                            parse_and_verify args 2 pkg_p false false ""
+                        no ->
+                            cmd == "unpack"
+                                yes ->
+                                    argc < 3
+                                        yes ->
+                                            usage
+                                    args -> collections.at 1 | "" -> pkg_p
+                                    args -> collections.at 2 | "" -> dst
+                                    parse_and_verify args 3 pkg_p false true dst
+                                no ->
+                                    cmd == "sha256"
+                                        yes ->
+                                            argc != 2
+                                                yes ->
+                                                    usage
+                                            args -> collections.at 1 | "" -> fp
+                                            fp -> fs.read_bytes -> rres
+                                            rres -> result.is_ok -> rok
+                                            rok == false
+                                                yes ->
+                                                    "failed to read file: " -> text.append fp -> debug.fail
+                                            rres -> result.unwrap -> fdata
+                                            fdata -> sha256_hex -> digest_hex
+                                            digest_hex -> text.append "  " -> text.append fp -> io.show
+                                        no ->
+                                            usage

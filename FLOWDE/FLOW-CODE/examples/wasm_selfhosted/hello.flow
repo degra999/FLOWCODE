@@ -1,0 +1,22 @@
+// Self-hosted WebAssembly v1 demo compiled directly by bin/flow_wasm
+// (zero dependency on archive/bootstrap-rust-stage0/).
+
+@add_pair a:int b:int
+    a + b -> back
+
+@main
+    "FLOW_WASM_OK" -> io.show
+    6 -> add_pair 7 -> s
+    s -> io.show
+    0 -> set acc
+    1 -> set k
+    loop 10
+        acc + k -> acc
+        k + 1 -> k
+    acc -> io.show
+    acc == 55
+        yes ->
+            "BRANCH_OK" -> io.show
+        no ->
+            "BRANCH_BAD" -> io.show
+    0 -> back

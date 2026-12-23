@@ -1,0 +1,19 @@
+use sys
+use io
+use option
+
+@main
+    "FLOWCODE_TEST_ENV" -> sys.env -> v
+    v -> option.is_some -> found
+    found
+        yes ->
+            v -> option.unwrap -> io.show
+        no ->
+            "MISSING" -> io.show
+    "__DEFINITELY_ABSENT_FLOWCODE_KEY__" -> sys.env -> m
+    m -> option.is_none -> absent
+    absent
+        yes ->
+            "NONE_OK" -> io.show
+        no ->
+            "UNEXPECTED" -> io.show

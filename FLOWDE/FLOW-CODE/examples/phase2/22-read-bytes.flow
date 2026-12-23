@@ -1,0 +1,7 @@
+use collections
+use fs
+use io
+
+@main
+    "22-read-bytes.flow" -> fs.read_bytes | [0] -> bytes
+    bytes -> collections.count -> io.show

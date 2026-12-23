@@ -1,0 +1,10 @@
+use sys
+use text
+use debug
+use io
+
+@main
+    sys.cwd -> dir
+    dir -> text.starts_with "/" -> is_abs
+    is_abs -> debug.assert
+    "cwd_ok" -> io.show

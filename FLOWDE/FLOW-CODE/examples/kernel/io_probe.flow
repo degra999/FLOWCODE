@@ -1,0 +1,13 @@
+@no_std
+@kernel
+cpu.cli
+port.out_u8 0x3F8 "Probe\n"
+port.in_u8 0x3FD
+mmio.write_u8 0xB8000 0x41
+mmio.write_u32 0xB8002 0x0F420F41
+mmio.read_u8 0xB8000
+mmio.read_u32 0xB8000
+cpu.invlpg 0x100000
+cpu.nop
+cpu.pause
+cpu.hlt

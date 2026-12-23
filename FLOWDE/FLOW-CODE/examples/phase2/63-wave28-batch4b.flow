@@ -1,0 +1,112 @@
+use io
+use convert
+use text
+
+// #020: Inline modules (incl. nested module & struct inside module)
+mod math_ext
+    #Vec2
+        x:int
+        y:int
+    @double x:int
+        x * 2 -> back
+    mod inner
+        @triple x:int
+            x * 3 -> back
+
+// #016: Methods on custom types (`impl <Type>`)
+#Point
+    x:int
+    y:int
+
+impl Point
+    @sum self:#Point
+        self.x -> sx
+        self.y -> sy
+        sx + sy -> back
+    @scale self:#Point k:int
+        self.x -> sx
+        self.y -> sy
+        sx * k -> nx
+        sy * k -> ny
+        Point nx ny -> back
+
+// #017: Shared behavior contracts (`trait` + `impl <Trait> for <Type>`)
+trait Measurable
+    @area self:#Self
+
+#Rect
+    w:int
+    h:int
+
+#Square
+    s:int
+
+impl Measurable for Rect
+    @area self:#Rect
+        self.w -> rw
+        self.h -> rh
+        rw * rh -> back
+
+impl Measurable for Square
+    @area self:#Square
+        self.s -> ss
+        ss * ss -> back
+
+// #043: Enum for `matches` pattern predicate
+#Expr
+    Lit val:int
+    Add a:int b:int
+    Neg x:int
+
+@main
+    // #020 test
+    math_ext.double 21 -> d
+    math_ext.inner.triple 7 -> t
+    math_ext.Vec2 3 4 -> v2
+    v2.x -> vx
+    v2.y -> vy
+    d -> convert.to_str -> d_s
+    t -> convert.to_str -> t_s
+    vx -> convert.to_str -> vx_s
+    vy -> convert.to_str -> vy_s
+    "mod=" -> text.append d_s -> text.append ":" -> text.append t_s -> text.append ":" -> text.append vx_s -> text.append ":" -> text.append vy_s -> io.show
+
+    // #016 test (direct + pipeline)
+    Point 3 5 -> p
+    p -> Point.sum -> ps
+    Point.scale p 4 -> p2
+    p2 -> Point.sum -> ps2
+    ps -> convert.to_str -> ps_s
+    ps2 -> convert.to_str -> ps2_s
+    "impl=" -> text.append ps_s -> text.append ":" -> text.append ps2_s -> io.show
+
+    // #017 test (multi-type trait contract)
+    Rect 6 7 -> r
+    Square 5 -> sq
+    r -> Rect.area -> ra
+    sq -> Square.area -> sa
+    ra -> convert.to_str -> ra_s
+    sa -> convert.to_str -> sa_s
+    "trait=" -> text.append ra_s -> text.append ":" -> text.append sa_s -> io.show
+
+    // #043 test (qualified, unqualified, or-pattern, wildcard, literals)
+    Expr.Lit 9 -> e_lit
+    Expr.Add 1 2 -> e_add
+    e_lit -> matches Expr.Lit -> m1
+    e_lit -> matches Add -> m2
+    e_add -> matches Expr.Add|Expr.Neg -> m3
+    e_add -> matches _ -> m4
+    42 -> matches 42 -> m5
+    42 -> matches 7 -> m6
+    "ok" -> matches "ok" -> m7
+    true -> matches true -> m8
+    m1 -> convert.to_str -> m1_s
+    m2 -> convert.to_str -> m2_s
+    m3 -> convert.to_str -> m3_s
+    m4 -> convert.to_str -> m4_s
+    m5 -> convert.to_str -> m5_s
+    m6 -> convert.to_str -> m6_s
+    m7 -> convert.to_str -> m7_s
+    m8 -> convert.to_str -> m8_s
+    "matches=" -> text.append m1_s -> text.append ":" -> text.append m2_s -> text.append ":" -> text.append m3_s -> text.append ":" -> text.append m4_s -> text.append ":" -> text.append m5_s -> text.append ":" -> text.append m6_s -> text.append ":" -> text.append m7_s -> text.append ":" -> text.append m8_s -> io.show
+    "WAVE28_OK" -> io.show

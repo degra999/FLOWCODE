@@ -1,0 +1,6 @@
+@main
+    wasm_list.new 2 -> xs
+    wasm_list.push xs 11 -> _l
+    // Out-of-bounds read must trap with WebAssembly unreachable
+    wasm_list.get xs 5 -> bad
+    bad -> io.show

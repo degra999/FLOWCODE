@@ -1,0 +1,113 @@
+use io
+use text
+use collections
+use convert
+use result
+
+@emit_state req_id:string total:int done:int
+    total - done -> rem
+    total -> convert.to_str -> ts
+    done -> convert.to_str -> ds
+    rem -> convert.to_str -> rs
+    "{\"id\":" -> text.append req_id -> text.append ",\"state\":{\"total\":" -> text.append ts -> text.append ",\"done\":" -> text.append ds -> text.append ",\"remaining\":" -> text.append rs -> text.append ",\"summary\":\"total=" -> text.append ts -> text.append " done=" -> text.append ds -> text.append " remaining=" -> text.append rs -> text.append "\"},\"error\":null}" -> out
+    out -> io.show
+    io.flush
+
+@emit_err req_id:string msg:string
+    "{\"id\":" -> text.append req_id -> text.append ",\"state\":null,\"error\":\"" -> text.append msg -> text.append "\"}" -> out
+    out -> io.show
+    io.flush
+
+@at_or_empty xs:list<string> idx:int
+    xs -> collections.at idx | "" -> back
+
+@extract_id line:string
+    line -> text.contains "\"id\":" -> has_id
+    has_id == false
+        yes ->
+            "0" -> back
+    line -> text.split "\"id\":" -> parts
+    parts -> collections.count -> pc
+    pc < 2
+        yes ->
+            "0" -> back
+    parts -> at_or_empty 1 -> after
+    after -> text.split "," -> cparts
+    cparts -> at_or_empty 0 -> raw
+    raw -> text.trim -> text.replace "}" "" -> cleaned
+    cleaned -> text.is_empty -> emp
+    emp
+        yes ->
+            "0" -> back
+    cleaned -> back
+
+@main
+    0 -> set total
+    0 -> set done
+    loop true
+        io.ask -> line_res
+        line_res -> result.is_err -> eof
+        eof
+            yes ->
+                stop
+            no ->
+                line_res -> result.unwrap -> raw
+                raw -> text.trim -> line
+                line -> text.is_empty -> is_emp
+                is_emp == false
+                    yes ->
+                        line -> extract_id -> rid
+                        false -> set handled
+                        line -> text.contains "\"event\":\"init\"" -> is_init
+                        is_init
+                            yes ->
+                                emit_state rid total done
+                                true -> handled
+                        handled == false
+                            yes ->
+                                line -> text.contains "\"event\":\"summary\"" -> is_sum
+                                is_sum
+                                    yes ->
+                                        emit_state rid total done
+                                        true -> handled
+                        handled == false
+                            yes ->
+                                line -> text.contains "\"event\":\"add_task\"" -> is_add
+                                is_add
+                                    yes ->
+                                        total + 1 -> total
+                                        emit_state rid total done
+                                        true -> handled
+                        handled == false
+                            yes ->
+                                line -> text.contains "\"event\":\"complete_task\"" -> is_done
+                                is_done
+                                    yes ->
+                                        done < total -> can_done
+                                        can_done
+                                            yes ->
+                                                done + 1 -> done
+                                        emit_state rid total done
+                                        true -> handled
+                        handled == false
+                            yes ->
+                                line -> text.contains "\"event\":\"cancel\"" -> is_cancel
+                                is_cancel
+                                    yes ->
+                                        emit_state rid total done
+                                        true -> handled
+                        handled == false
+                            yes ->
+                                line -> text.contains "\"event\":\"shutdown\"" -> is_shut
+                                is_shut
+                                    yes ->
+                                        emit_state rid total done
+                                        stop
+                        handled == false
+                            yes ->
+                                line -> text.starts_with "{" -> is_obj
+                                is_obj == false
+                                    yes ->
+                                        emit_err "0" "invalid_json"
+                                    no ->
+                                        emit_err rid "unknown_event"

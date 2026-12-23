@@ -1,0 +1,16 @@
+use fs
+use io
+use sys
+use result
+
+@main
+    sys.args -> args
+    args -> collections.at 0 | "ok.txt" -> target
+    target -> fs.read -> r
+    r -> result.is_ok -> ok
+    ok
+        yes ->
+            "READ_OK" -> io.show
+        no ->
+            "READ_DENIED" -> io.show
+            1 -> sys.exit

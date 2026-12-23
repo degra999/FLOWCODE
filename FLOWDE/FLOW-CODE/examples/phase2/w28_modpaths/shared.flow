@@ -1,0 +1,2 @@
+@add_ten x:int
+    x + 10 -> back

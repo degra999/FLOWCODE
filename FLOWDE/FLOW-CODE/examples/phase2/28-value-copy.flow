@@ -1,0 +1,21 @@
+use collections
+use debug
+use io
+#Point
+    x:int
+@append_local values:list<int>
+    values -> collections.add 3 -> io.show
+@edit_local values:map<string, int>
+    values -> collections.put "inside" 2 -> debug.format -> io.show
+@show_point point:#Point
+    point -> debug.format -> io.show
+@main
+    [1, 2] -> numbers
+    numbers -> append_local
+    numbers -> io.show
+    ["before": 1] -> original_map
+    original_map -> edit_local
+    original_map -> debug.format -> io.show
+    Point 7 -> point
+    point -> show_point
+    point -> debug.format -> io.show

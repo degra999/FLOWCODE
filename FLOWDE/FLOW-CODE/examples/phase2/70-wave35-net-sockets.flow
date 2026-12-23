@@ -1,0 +1,110 @@
+use net
+use result
+use debug
+use io
+use collections
+
+@main
+    // 1) TCP loopback listen (ephemeral port 0) -> port -> connect -> accept -> send -> recv
+    0 -> net.tcp_listen -> lr
+    lr -> result.is_ok -> lok
+    lok == false
+        yes ->
+            "net.tcp_listen failed" -> debug.fail
+    lr -> result.unwrap -> lfd
+
+    lfd -> net.tcp_port -> pr
+    pr -> result.is_ok -> pok
+    pok == false
+        yes ->
+            "net.tcp_port failed" -> debug.fail
+    pr -> result.unwrap -> port
+    port <= 0
+        yes ->
+            "expected positive ephemeral tcp port" -> debug.fail
+
+    port -> net.tcp_connect -> cr
+    cr -> result.is_ok -> cok
+    cok == false
+        yes ->
+            "net.tcp_connect failed" -> debug.fail
+    cr -> result.unwrap -> cfd
+
+    lfd -> net.tcp_accept -> ar
+    ar -> result.is_ok -> aok
+    aok == false
+        yes ->
+            "net.tcp_accept failed" -> debug.fail
+    ar -> result.unwrap -> sfd
+
+    cfd -> net.send "ping-tcp" -> sr
+    sr -> result.unwrap -> sn
+    sn != 8
+        yes ->
+            "expected 8 bytes sent over tcp" -> debug.fail
+
+    sfd -> net.recv 64 -> rr
+    rr -> result.is_ok -> rok
+    rok == false
+        yes ->
+            "net.recv failed" -> debug.fail
+    rr -> result.unwrap -> got
+    got != "ping-tcp"
+        yes ->
+            "tcp echo payload mismatch" -> debug.fail
+
+    sfd -> net.send "pong-tcp" -> sr2
+    sr2 -> result.unwrap -> sn2
+    sn2 != 8
+        yes ->
+            "expected 8 bytes echoed over tcp" -> debug.fail
+    cfd -> net.recv 64 -> rr2
+    rr2 -> result.unwrap -> got2
+    got2 != "pong-tcp"
+        yes ->
+            "tcp client recv mismatch" -> debug.fail
+
+    cfd -> net.close -> _c1
+    sfd -> net.close -> _c2
+    lfd -> net.close -> _c3
+
+    // 2) UDP loopback bind -> send -> recv
+    0 -> net.udp_bind -> ur1
+    ur1 -> result.unwrap -> ufd1
+    0 -> net.udp_bind -> ur2
+    ur2 -> result.unwrap -> ufd2
+    ufd2 -> net.tcp_port -> upr
+    upr -> result.unwrap -> uport
+
+    ufd1 -> net.udp_send uport "hello-udp" -> usr
+    usr -> result.unwrap -> usn
+    usn != 9
+        yes ->
+            "expected 9 bytes sent over udp" -> debug.fail
+    ufd2 -> net.udp_recv 64 -> urr
+    urr -> result.unwrap -> ugot
+    ugot != "hello-udp"
+        yes ->
+            "udp payload mismatch" -> debug.fail
+
+    ufd1 -> net.close -> _u1
+    ufd2 -> net.close -> _u2
+
+    // 3) Negative cases: invalid port, negative fd, closed fd
+    70000 -> net.tcp_listen -> badp
+    badp -> result.is_err -> badp_e
+    badp_e == false
+        yes ->
+            "port 70000 must fail" -> debug.fail
+    -1 -> net.close -> badfd
+    badfd -> result.is_err -> badfd_e
+    badfd_e == false
+        yes ->
+            "close(-1) must fail" -> debug.fail
+    -1 -> net.recv 16 -> badrv
+    badrv -> result.is_err -> badrv_e
+    badrv_e == false
+        yes ->
+            "recv(-1) must fail" -> debug.fail
+
+    "WAVE35_NET_OK" -> io.show

@@ -1,0 +1,6 @@
+@no_std
+@kernel
+    port.out_u8 0x3F8 "FloworkOS\n"
+    cpu.cr3_read
+    cpu.rdtsc
+    cpu.ret

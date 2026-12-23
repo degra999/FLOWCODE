@@ -1,0 +1,4 @@
+// Self-hosted WebAssembly v1 capability-denial demo: fs.read returns ERR_UNSUPPORTED_CAP (-101).
+@main
+    "secret.txt" -> fs.read -> _
+    0 -> back

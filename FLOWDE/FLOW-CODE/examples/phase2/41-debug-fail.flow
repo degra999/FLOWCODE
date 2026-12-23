@@ -1,0 +1,9 @@
+use debug
+use io
+
+@main
+    true
+        yes ->
+            "The required resource is unavailable." -> debug.fail
+        no ->
+            "This branch is unreachable." -> io.show

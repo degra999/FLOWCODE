@@ -1,0 +1,20 @@
+@main
+    wasm_f64.from_int 7 -> a
+    wasm_f64.from_int 2 -> b
+    wasm_f64.div a b -> q
+    q -> wasm_f64.print
+    wasm_f64.add q a -> s
+    s -> wasm_f64.print
+    wasm_f64.sub s b -> d
+    d -> wasm_f64.print
+    wasm_f64.mul q b -> p
+    p -> wasm_f64.print
+    wasm_f64.to_int d -> di
+    di -> io.show
+    wasm_f64.lt b a -> c1
+    c1 -> io.show
+    wasm_f64.gt a b -> c2
+    c2 -> io.show
+    wasm_f64.eq p a -> c3
+    c3 -> io.show
+    "WASM_W33_F64_OK" -> io.show

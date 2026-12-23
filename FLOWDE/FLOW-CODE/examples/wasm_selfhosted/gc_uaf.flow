@@ -1,0 +1,7 @@
+use io
+
+@main
+    wasm_gc.alloc 2 -> a
+    wasm_gc.store a 0 42 -> _
+    wasm_gc.collect -> _
+    wasm_gc.load a 0 -> io.show

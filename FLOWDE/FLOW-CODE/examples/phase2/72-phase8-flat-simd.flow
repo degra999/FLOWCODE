@@ -1,0 +1,112 @@
+use io
+use debug
+use collections
+use flat_i64
+
+@main
+    // 1) flat_new, push with 2x growth, len, get, set
+    flat_i64.new 2 -> set a
+    a -> flat_i64.len -> len0
+    len0 != 0
+        yes ->
+            "BAD_LEN0" -> debug.fail
+    0 -> set i
+    loop 20
+        i * 3 -> v
+        a -> flat_i64.push v -> a
+        i + 1 -> i
+    a -> flat_i64.len -> len20
+    len20 != 20
+        yes ->
+            "BAD_LEN20" -> debug.fail
+    a -> flat_i64.get 10 -> g10
+    g10 != 30
+        yes ->
+            "BAD_GET10" -> debug.fail
+    a -> flat_i64.set 10 99 -> s10
+    s10 != 99
+        yes ->
+            "BAD_SET10" -> debug.fail
+    a -> flat_i64.get 10 -> g10b
+    g10b != 99
+        yes ->
+            "BAD_GET10B" -> debug.fail
+
+    // 2) Scalar vs SSE2 sum parity across empty, odd, even, tail, and larger lengths
+    [0, 1, 2, 3, 4, 5, 7, 8, 9, 100] -> lens
+    0 -> set li
+    loop 10
+        lens -> collections.at li | 0 -> n
+        flat_i64.zeros n -> set buf
+        0 -> set j
+        loop n
+            j + 1 -> jv
+            buf -> flat_i64.set j jv -> _
+            j + 1 -> j
+        buf -> flat_i64.sum_scalar -> ss
+        buf -> flat_i64.sum -> sv
+        ss != sv
+            yes ->
+                "SUM_MISMATCH" -> debug.fail
+        n + 1 -> np1
+        n * np1 -> n2
+        n2 / 2 -> exp
+        sv != exp
+            yes ->
+                "SUM_EXP_FAIL" -> debug.fail
+        li + 1 -> li
+
+    // 3) fill, add_into (SSE2 + scalar tail), dot
+    flat_i64.zeros 7 -> set x
+    flat_i64.zeros 7 -> set y
+    flat_i64.zeros 7 -> set dst
+    x -> flat_i64.fill 5 -> _
+    y -> flat_i64.fill 3 -> _
+    dst -> flat_i64.add_into x y -> _
+    dst -> flat_i64.sum -> ds
+    ds != 56
+        yes ->
+            "ADD_INTO_FAIL" -> debug.fail
+    x -> flat_i64.dot y -> dt
+    dt != 105
+        yes ->
+            "DOT_FAIL" -> debug.fail
+
+    // 4) Aliasing dst == x in add_into
+    x -> flat_i64.add_into x y -> _
+    x -> flat_i64.sum -> xs2
+    xs2 != 56
+        yes ->
+            "ALIAS_FAIL" -> debug.fail
+
+    // 5) Empty buffers: sum, add_into, dot, fill
+    flat_i64.zeros 0 -> set z0
+    flat_i64.zeros 0 -> set z1
+    z0 -> flat_i64.fill 9 -> _
+    z0 -> flat_i64.sum -> zs0
+    zs0 != 0
+        yes ->
+            "EMPTY_SUM_FAIL" -> debug.fail
+    z0 -> flat_i64.add_into z0 z1 -> _
+    z0 -> flat_i64.dot z1 -> zd0
+    zd0 != 0
+        yes ->
+            "EMPTY_DOT_FAIL" -> debug.fail
+
+    // 6) Large buffer check (10000 elements)
+    flat_i64.zeros 10000 -> set big
+    0 -> set k
+    loop 10000
+        k + 1 -> kv
+        big -> flat_i64.set k kv -> _
+        k + 1 -> k
+    big -> flat_i64.sum_scalar -> bss
+    big -> flat_i64.sum -> bsv
+    bss != bsv
+        yes ->
+            "BIG_SUM_MISMATCH" -> debug.fail
+    bsv != 50005000
+        yes ->
+            "BIG_SUM_EXP_FAIL" -> debug.fail
+
+    "PHASE8_FLAT_SIMD_OK" -> io.show

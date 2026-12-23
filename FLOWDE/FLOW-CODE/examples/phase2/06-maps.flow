@@ -1,0 +1,17 @@
+use collections
+use io
+@main
+    ["count": 3, "other": 4] -> values
+    values -> collections.contains_key "count" -> io.show
+    values -> collections.contains_key "missing" -> io.show
+    values -> collections.get_or "count" 0 -> io.show
+    values -> collections.get_or "missing" 5 -> io.show
+    values -> collections.drop "other" -> without_other
+    without_other -> collections.count -> io.show
+    without_other -> collections.get "other" | 0 -> io.show
+    values -> collections.keys -> keys
+    keys -> loop key
+        key -> io.show
+    values -> collections.values -> entries
+    entries -> loop entry
+        entry -> io.show

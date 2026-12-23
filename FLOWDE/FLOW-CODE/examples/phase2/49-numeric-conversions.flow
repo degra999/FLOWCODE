@@ -1,0 +1,10 @@
+use convert
+use io
+use result
+
+@main
+    12.75 -> convert.float_to_int -> truncated
+    truncated -> result.unwrap -> io.show
+    0.0 - 12.75 -> convert.float_to_int -> negative
+    negative -> result.unwrap -> io.show
+    42 -> convert.int_to_float -> io.show

@@ -1,0 +1,5 @@
+use io
+use sys
+
+@main
+    sys.target_os -> io.show

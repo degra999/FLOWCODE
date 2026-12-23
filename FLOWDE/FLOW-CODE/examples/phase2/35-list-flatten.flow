@@ -1,0 +1,10 @@
+use collections
+use io
+
+@empty_ints values:list<int>
+    values -> back
+
+@main
+    [] -> empty_ints -> empty
+    [[1, 2], empty, [3], [4, 5]] -> collections.flatten -> values
+    values -> io.show

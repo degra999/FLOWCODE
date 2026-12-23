@@ -1,0 +1,18 @@
+use collections
+use io
+
+@empty_ints values:list<int>
+    values -> back
+
+@main
+    [] -> empty_ints -> empty
+    [1, 2] -> left
+    [3, 4] -> right
+    left -> collections.extend right -> joined
+    left -> io.show
+    right -> io.show
+    joined -> io.show
+    empty -> collections.extend right -> right_only
+    right_only -> io.show
+    left -> collections.extend empty -> left_only
+    left_only -> io.show

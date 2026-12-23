@@ -1,0 +1,91 @@
+// Wave 32: #213 C ABI primitive scalar types (Linux x86_64 LP64 parity with GCC)
+
+#[repr(C)]
+#CLp64Frame
+    ch: c_char
+    sh: c_short
+    n: c_int
+    flt: c_float
+    lg: c_long
+    sz: c_size_t
+    dbl: c_double
+    vp: c_void_ptr
+    flag: c_bool
+
+@main
+    // Verify all 17 LP64 C ABI scalar sizes
+    mem.size_of c_char -> s1
+    mem.size_of c_schar -> s2
+    mem.size_of c_uchar -> s3
+    mem.size_of c_bool -> s4
+    mem.size_of c_short -> s5
+    mem.size_of c_ushort -> s6
+    mem.size_of c_int -> s7
+    mem.size_of c_uint -> s8
+    mem.size_of c_float -> s9
+    mem.size_of c_long -> s10
+    mem.size_of c_ulong -> s11
+    mem.size_of c_longlong -> s12
+    mem.size_of c_ulonglong -> s13
+    mem.size_of c_size_t -> s14
+    mem.size_of c_ssize_t -> s15
+    mem.size_of c_double -> s16
+    mem.size_of c_void_ptr -> s17
+    s1 == 1 -> debug.assert
+    s2 == 1 -> debug.assert
+    s3 == 1 -> debug.assert
+    s4 == 1 -> debug.assert
+    s5 == 2 -> debug.assert
+    s6 == 2 -> debug.assert
+    s7 == 4 -> debug.assert
+    s8 == 4 -> debug.assert
+    s9 == 4 -> debug.assert
+    s10 == 8 -> debug.assert
+    s11 == 8 -> debug.assert
+    s12 == 8 -> debug.assert
+    s13 == 8 -> debug.assert
+    s14 == 8 -> debug.assert
+    s15 == 8 -> debug.assert
+    s16 == 8 -> debug.assert
+    s17 == 8 -> debug.assert
+
+    // Verify LP64 alignments & fixed-size array
+    mem.align_of c_char -> a1
+    mem.align_of c_short -> a2
+    mem.align_of c_int -> a3
+    mem.align_of c_float -> a4
+    mem.align_of c_long -> a5
+    mem.align_of c_size_t -> a6
+    mem.align_of c_double -> a7
+    mem.align_of c_void_ptr -> a8
+    mem.size_of c_int[5] -> arr_sz
+    mem.align_of c_int[5] -> arr_al
+    a1 == 1 -> debug.assert
+    a2 == 2 -> debug.assert
+    a3 == 4 -> debug.assert
+    a4 == 4 -> debug.assert
+    a5 == 8 -> debug.assert
+    a6 == 8 -> debug.assert
+    a7 == 8 -> debug.assert
+    a8 == 8 -> debug.assert
+    arr_sz == 20 -> debug.assert
+    arr_al == 4 -> debug.assert
+
+    // Verify #[repr(C)] CLp64Frame layout (matches GCC sizeof=56, align=8)
+    // ch@0(1) pad(1) sh@2(2) n@4(4) flt@8(4) pad(4) lg@16(8) sz@24(8) dbl@32(8) vp@40(8) flag@48(1) pad(7) => 56
+    packed.assert_size CLp64Frame 56 -> _
+    packed.assert_offset CLp64Frame ch 0 -> _
+    packed.assert_offset CLp64Frame sh 2 -> _
+    packed.assert_offset CLp64Frame n 4 -> _
+    packed.assert_offset CLp64Frame flt 8 -> _
+    packed.assert_offset CLp64Frame lg 16 -> _
+    packed.assert_offset CLp64Frame sz 24 -> _
+    packed.assert_offset CLp64Frame dbl 32 -> _
+    packed.assert_offset CLp64Frame vp 40 -> _
+    packed.assert_offset CLp64Frame flag 48 -> _
+    mem.size_of CLp64Frame -> fsz
+    mem.align_of CLp64Frame -> fal
+    fsz == 56 -> debug.assert
+    fal == 8 -> debug.assert
+
+    "WAVE32_OK" -> io.show

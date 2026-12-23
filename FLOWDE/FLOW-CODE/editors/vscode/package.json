@@ -1,0 +1,68 @@
+{
+  "name": "flowcode-language-support",
+  "displayName": "FlowCode Language Support",
+  "description": "Basic syntax highlighting and editor behavior for FlowCode source files.",
+  "version": "0.1.0",
+  "publisher": "flowork-os",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "flowcode",
+        "aliases": [
+          "FlowCode",
+          "flow"
+        ],
+        "extensions": [
+          ".flow"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "flowcode",
+        "scopeName": "source.flowcode",
+        "path": "./syntaxes/flowcode.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "flowcode.startLsp",
+        "title": "FlowCode: Start Language Server (flowcode lsp)"
+      },
+      {
+        "command": "flowcode.formatFile",
+        "title": "FlowCode: Format Current File (flowcode fmt)"
+      },
+      {
+        "command": "flowcode.runTests",
+        "title": "FlowCode: Run Test Suite (flowcode test)"
+      },
+      {
+        "command": "flowcode.debugArtifact",
+        "title": "FlowCode: Debug Compiled Artifact (flowcode debug --json)"
+      }
+    ],
+    "configuration": {
+      "title": "FlowCode",
+      "properties": {
+        "flowcode.executablePath": {
+          "type": "string",
+          "default": "flowcode",
+          "description": "Path to the FlowCode CLI binary used for lsp, fmt, test, and debug."
+        },
+        "flowcode.lsp.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable diagnostics, formatting, symbols, definitions, and hover via `flowcode lsp`."
+        }
+      }
+    }
+  }
+}

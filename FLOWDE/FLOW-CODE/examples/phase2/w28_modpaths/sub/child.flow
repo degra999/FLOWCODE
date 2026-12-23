@@ -1,0 +1,11 @@
+use super::shared as sh_sup
+use parent::shared as sh_par
+use crate::shared as sh_cr
+use root::shared as sh_rt
+use self::leaf
+@compute x:int
+    x -> leaf.twice -> a
+    a -> sh_sup.add_ten -> b
+    b -> sh_par.add_ten -> c
+    c -> sh_cr.add_ten -> d
+    d -> sh_rt.add_ten -> back
